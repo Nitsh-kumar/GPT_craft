@@ -185,6 +185,9 @@ function Get-LogicalCommandLines {
 
 Write-Host '[1/6] Checking required core harness files...' -ForegroundColor Yellow
 $requiredFiles = @(
+    'backend/pyproject.toml',
+    'backend/uv.lock',
+    'backend/.python-version',
     'AGENTS.md',
     'backend/AGENTS.md',
     'frontend/AGENTS.md',
@@ -376,7 +379,6 @@ if (Test-Path -LiteralPath $skillsDir) {
 }
 
 $rootHarnessFiles = @('AGENTS.md', 'CODING_STANDARDS.md', 'GLOSSARY.md', 'DESIGN.md', 'README.md', 'vercel.json')
-$backendLockFiles = @('requirements.in', 'requirements.lock', 'requirements-dev.lock')
 
 foreach ($docFull in $docFilesToCheck) {
     $docRel = ConvertTo-RepoRelativePath -FullPath $docFull
@@ -448,10 +450,6 @@ foreach ($docFull in $docFilesToCheck) {
                     if (-not (Test-RepoOrDocPathExists -CandidatePath $cleanNoAnchor -BaseDirs @($repoRoot))) {
                         Add-HarnessFailure "Missing root harness file referenced in ${docRel}:${lineNo} -> '$rawToken'"
                     }
-                } elseif ($span.Trim() -eq $rawToken -and $backendLockFiles -contains $cleanNoAnchor -and ($docRel -eq 'backend/AGENTS.md' -or $docRel -eq 'docs/OPERATIONS.md')) {
-                    if (-not (Test-RepoOrDocPathExists -CandidatePath $cleanNoAnchor -BaseDirs @((Join-Path $repoRoot 'backend')))) {
-                        Add-HarnessFailure "Missing backend lock/requirement file referenced in ${docRel}:${lineNo} -> '$rawToken'"
-                    }
                 }
             }
         }
@@ -501,14 +499,8 @@ foreach ($scanPath in ($scanFiles | Select-Object -Unique)) {
         $lineNo = $l.LineNumber
         $text = $l.Text
 
-        if ($text -match '(?i)\bpip\s+install\b[^\r\n]*?(?:-r|--requirement)\s+(?:[^\s"'']*[/\\])?requirements\.txt\b') {
-            if ($text -notmatch $negationPattern) {
-                Add-HarnessFailure "Banned drifted command in ${rel}:${lineNo}: unhashed 'pip install -r requirements.txt' (use hashed requirements-dev.lock)."
-            }
-        }
-
-        if ($text -match '(?i)\bpip\s+install\b[^\r\n]*\brequirements-dev\.lock\b' -and $text -notmatch '(?i)--require-hashes') {
-            Add-HarnessFailure "Banned drifted command in ${rel}:${lineNo}: 'requirements-dev.lock' used with pip install without '--require-hashes'."
+        if ($text -match '(?i)\bpip\s+install\b.*\brequirements(?:-dev)?\.(txt|lock|in)\b' -and $text -notmatch $negationPattern) {
+            Add-HarnessFailure "Obsolete Python install in ${rel}:${lineNo}. Use uv sync --locked."
         }
     }
 

@@ -22,12 +22,10 @@ GPT_craft/
 │   ├── app/                # Application source (api, ai, core, db, schemas, services)
 │   ├── tests/              # Offline pytest contract and unit test suite
 │   ├── .env.example        # Backend environment template
-│   ├── mcp_servers.json    # Optional MCP server configuration
-│   ├── requirements.in     # Canonical runtime dependency inputs
-│   ├── requirements.lock   # Committed hashed runtime lockfile
-│   ├── requirements-dev.in # Canonical dev/test dependency inputs
-│   ├── requirements-dev.lock # Committed hashed dev/test lockfile
-│   └── requirements.txt    # Wrapper referencing requirements.lock
+│   ├── .python-version     # Python 3.14
+│   ├── pyproject.toml      # Runtime and development dependencies
+│   ├── uv.lock             # Locked versions and artifact hashes
+│   └── mcp_servers.json    # Optional MCP server configuration
 ├── frontend/               # React 19 + TypeScript + Vite 6 + Tailwind v4 SPA
 │   ├── AGENTS.md           # Frontend-specific agent rules
 │   ├── src/                # UI components, hooks, context, API client, types
@@ -38,27 +36,25 @@ GPT_craft/
 │   └── vercel.json         # Optional Vercel frontend-only adapter config
 ├── docs/                   # Operations runbook, project status, ADRs, specs
 ├── scripts/                # Verification (verify.ps1), dev launcher, hook tests
-├── requirements.txt        # Root wrapper referencing backend/requirements.lock
 └── vercel.json             # Optional Vercel full-stack adapter config
 ```
 
 ## Quick Start (Local Development)
 
-Requires **Python 3.12** and **Node 24**.
+Requires **uv with Python 3.14**, **PostgreSQL 16+** and **Node 24**. Configure `DATABASE_URL` before migrating or starting the app.
 
 ### 1. Backend Setup (`backend/`)
 
 ```powershell
 cd backend
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-dev.lock
+uv sync --locked
 Copy-Item .env.example .env
 # Edit .env with DATABASE_URL, SECRET_KEY, GROQ_API_KEY, and auth settings
-.\.venv\Scripts\python.exe -m app.db.migrate
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+uv run --locked python -m app.db.migrate
+uv run --locked python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-On POSIX shells, use `.venv/bin/python -m pip install --require-hashes -r requirements-dev.lock`. For production/runtime-only installs without test tools, install from `backend/requirements.lock` using `--require-hashes -r requirements.lock`.
+uv creates `backend/.venv`. The same uv commands work on POSIX. For production, use `uv sync --locked --no-dev`.
 
 Interactive API docs are available at `http://localhost:8000/docs`.
 
@@ -87,7 +83,7 @@ This repository is configured with an **Antigravity (AGY) CLI** harness and uses
   - `trivy`: Dependency, container, and IaC security scanning.
 - **Session Lifecycle Hook**: [`.agents/hooks.json`](.agents/hooks.json) invokes [`.agents/scripts/session_start.ps1`](.agents/scripts/session_start.ps1) for fast, offline-safe repository context at session start.
 
-Run the full-stack verification suite anytime with:
+Set `GPTCRAFT_TEST_DATABASE_URL` to a dedicated [PostgreSQL test database](docs/OPERATIONS.md#full-stack-verification) ending in `_test` before running full-stack verification.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
@@ -97,18 +93,18 @@ powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 
 GPTCraft's primary architecture is **cloud-agnostic self-hosted**:
 
-1. **Database & Migration**: Provision PostgreSQL, back up existing data, stop chat traffic, and run [`backend/app/db/migrate.py`](backend/app/db/migrate.py) (`cd backend && python -m app.db.migrate`) as the backend database owner before promoting application code. Migration creates tables and enables PostgreSQL RLS across all internal tables.
-2. **Backend ASGI Server**: Install hashed runtime dependencies (`python -m pip install --require-hashes -r backend/requirements.lock`), configure secrets (`DATABASE_URL`, `SECRET_KEY`, `GROQ_API_KEY`, `FRONTEND_URL`, and optional Google/Supabase auth variables), and serve `app.main:app` with Uvicorn/ASGI.
+1. **Database & Migration**: Provision PostgreSQL, back up existing data, stop chat traffic, and run [`backend/app/db/migrate.py`](backend/app/db/migrate.py) (`cd backend && uv run --locked --no-dev python -m app.db.migrate`) as the backend database owner before promoting application code. Migration creates tables and enables PostgreSQL RLS across all internal tables.
+2. **Backend ASGI Server**: From `backend/`, run `uv sync --locked --no-dev`, configure secrets (`DATABASE_URL`, `SECRET_KEY`, `GROQ_API_KEY`, `FRONTEND_URL`, and optional Google/Supabase auth variables), and serve `app.main:app` with Uvicorn/ASGI.
 3. **Frontend SPA Build & Reverse Proxy**: Build `frontend/` (`npm ci && npm run lint && npm run build`) and serve `frontend/dist` behind a reverse proxy. Forward `/auth/*`, `/chat`, `/chat/*`, `/memory`, `/memory/*`, `/health`, `/docs`, and `/openapi.json` to FastAPI (preserving streaming disconnect propagation for SSE cancellation) and route SPA `GET` paths to `index.html`.
 
 ### Optional PaaS Adapters
 
-- **Vercel ([`vercel.json`](vercel.json), [`frontend/vercel.json`](frontend/vercel.json), [`api/index.py`](api/index.py))**: Import the repository root with the **Other** framework preset (leaving framework unset so root `vercel.json` builds Vite into `public/` and routes API traffic to `api/index.py`). Git auto-deployments are held (`"git": { "deploymentEnabled": false }`). Configure `DATABASE_URL`, `SECRET_KEY`, `GROQ_API_KEY`, `FRONTEND_URL`, and optional `SUPABASE_URL` / public `SUPABASE_ANON_KEY` (never a Supabase service-role key in `VITE_*` variables). Leave `VITE_API_BASE_URL` unset for same-origin calls.
+- **Vercel ([`vercel.json`](vercel.json), [`frontend/vercel.json`](frontend/vercel.json), [`api/index.py`](api/index.py))**: [Prepare the deployment checkout](docs/OPERATIONS.md#vercel) and import its root with the **Other** framework preset (leaving framework unset so root `vercel.json` builds Vite into `public/` and routes API traffic to `api/index.py`). Git auto-deployments are held (`"git": { "deploymentEnabled": false }`). Configure `DATABASE_URL`, `SECRET_KEY`, `GROQ_API_KEY`, `FRONTEND_URL`, and optional `SUPABASE_URL` / public `SUPABASE_ANON_KEY` (never a Supabase service-role key in `VITE_*` variables). Leave `VITE_API_BASE_URL` unset for same-origin calls.
 - **Cloudflare (`gpt-craft-backend`)**: Optional worker/backend adapter; scope build triggers in the Cloudflare dashboard to `main` promotions as documented in [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
 
 ## Reliability and Release Status
 
-Use Python 3.12 and Node 24. Public paid Plan changes remain disabled pending verified billing (`free`, `super`, `hyper` tiers). Models resolve to actual Groq provider IDs (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`); provider errors are never masked with canned success text.
+Use uv with Python 3.14 and Node 24. Public paid Plan changes remain disabled pending verified billing (`free`, `super`, `hyper` tiers). Models resolve to actual Groq provider IDs (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`); provider errors are never masked with canned success text.
 
 - [`docs/OPERATIONS.md`](docs/OPERATIONS.md): Authoritative runtime install, maintenance-window migration, accounting policy, HTTP/SSE contract summary, CI checks, and release smoke checks.
 - [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md): Shipped versus planned capabilities and release gates.

@@ -27,7 +27,7 @@ The repository includes modular skills in `.github/skills/` that specify procedu
 
 3. **`trivy`** ([`.github/skills/trivy/SKILL.md`](./skills/trivy/SKILL.md)):
    - **Purpose**: Comprehensive security scanner for CVE vulnerabilities, exposed secrets, IaC misconfigurations, and SBOM generation.
-   - **Trigger**: When scanning filesystems, dependencies (`requirements.txt`, `package.json`), Dockerfiles, or container images for security risks.
+   - **Trigger**: When scanning filesystems, dependencies (`backend/uv.lock`, `package.json`), Dockerfiles, or container images for security risks.
 
 ---
 

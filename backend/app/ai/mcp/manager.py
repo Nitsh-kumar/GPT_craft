@@ -17,15 +17,19 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from langchain_core.tools import StructuredTool
 
-from app.ai.mcp.adapter import mcp_tool_to_structured_tool
+from app.ai.mcp.adapter import mcp_tool_to_structured_tool, resolve_capability_tier
 from app.ai.tools.workspace import get_workspace_root
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_RPC_TIMEOUT_SECONDS = 10.0
-DEFAULT_MCP_CAPABILITY_TIER = 2
 _PRODUCTION_ENV_VALUES = {"prod", "production"}
 _ENV_VAR_NAMES = ("GPTCRAFT_ENV", "APP_ENV", "ENVIRONMENT", "ENV")
+
+
+def host_tools_enabled() -> bool:
+    """Operator opt-in only. Shared deployments must leave this disabled."""
+    return os.getenv("GPTCRAFT_SINGLE_OPERATOR", "").strip().lower() == "true"
 
 
 def is_production_env() -> bool:
@@ -572,33 +576,15 @@ class MCPManager:
             return []
 
         transport = config.get("transport", "stdio").lower()
+        if transport == "stdio" and not host_tools_enabled():
+            logger.warning("Host stdio disabled for %s", name)
+            return []
         effective_timeout = (
             timeout
             if timeout is not None
             else config.get("timeout", DEFAULT_RPC_TIMEOUT_SECONDS)
         )
-        raw_tier = config.get("tier")
-        if raw_tier is None:
-            tier = DEFAULT_MCP_CAPABILITY_TIER
-        else:
-            try:
-                tier = int(raw_tier)
-            except (TypeError, ValueError):
-                logger.warning(
-                    "Invalid capability tier %r for MCP server '%s'; defaulting to Tier %d.",
-                    raw_tier,
-                    name,
-                    DEFAULT_MCP_CAPABILITY_TIER,
-                )
-                tier = DEFAULT_MCP_CAPABILITY_TIER
-            if tier not in (1, 2, 3):
-                logger.warning(
-                    "Unsupported capability tier %s for MCP server '%s'; defaulting to Tier %d.",
-                    tier,
-                    name,
-                    DEFAULT_MCP_CAPABILITY_TIER,
-                )
-                tier = DEFAULT_MCP_CAPABILITY_TIER
+        tier = resolve_capability_tier(config.get("tier"))
 
         client: BaseMCPClient
         if transport == "stdio":

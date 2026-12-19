@@ -115,7 +115,7 @@ def test_mcp_manager_stdio_mock_server_lifecycle_and_fault_tolerance(tmp_path):
             # Fault-tolerant tool error handling returns clean string instead of crashing
             fail_result = tools["mock_fail"].invoke({"reason": "simulated error"})
             assert "Error from MCP server 'mock'" in fail_result
-            assert "simulated error" in fail_result
+            assert "simulated error" not in fail_result  # private remote details
 
             # Shrink client timeout after handshake to test RPC timeout without slow waiting
             manager._clients["mock"].timeout = 0.25
@@ -247,7 +247,8 @@ def test_default_mcp_config_disables_mock_server_and_blocks_production_spawn(
         prod_manager.close()
 
 
-def test_mcp_tools_default_to_tier_2_and_enforce_hitl_gating(monkeypatch):
+@pytest.mark.parametrize("invalid_tier", ["invalid", True, 1.5])
+def test_mcp_tools_default_to_tier_2_and_enforce_hitl_gating(monkeypatch, invalid_tier):
     monkeypatch.delitem(TOOL_CAPABILITY_TIERS, "ext_unannotated_action", raising=False)
     monkeypatch.delitem(TOOL_CAPABILITY_TIERS, "ext_invalid_tier_action", raising=False)
 
@@ -307,6 +308,14 @@ def test_mcp_tools_default_to_tier_2_and_enforce_hitl_gating(monkeypatch):
         assert "Needs manual verification" in rejected
         fake_client.call_tool.assert_not_called()
 
+    with patch("app.ai.mcp.adapter.interrupt", return_value={"decision": "reject", "feedback": "x" * 5000}):
+        assert len(tool.invoke({"target": "example"})) <= 4000
+    with patch("app.ai.mcp.adapter.interrupt", return_value={"decision": "approve"}):
+        fake_client.call_tool.side_effect = RuntimeError("private details" * 500)
+        error = tool.invoke({"target": "example"})
+        assert len(error) <= 4000 and "private details" not in error
+        fake_client.call_tool.reset_mock(side_effect=True)
+
     # Modification via HITL interrupt updates forwarded parameters
     with patch(
         "app.ai.mcp.adapter.interrupt",
@@ -326,7 +335,7 @@ def test_mcp_tools_default_to_tier_2_and_enforce_hitl_gating(monkeypatch):
     with patch("app.ai.mcp.manager.StdioMCPClient", return_value=fake_client_invalid):
         MCPManager().register_server(
             "external_invalid_tier",
-            {"transport": "stdio", "command": "npx", "tier": "invalid"},
+            {"transport": "stdio", "command": "npx", "tier": invalid_tier},
         )
     assert TOOL_CAPABILITY_TIERS["ext_invalid_tier_action"] == 2
     assert get_tool_tier("ext_invalid_tier_action") == 2
@@ -457,8 +466,9 @@ def test_mcp_tier_2_langgraph_interrupt_and_tier_1_explicit_override(monkeypatch
     assert "[Truncated to 4,000 chars]" in out_content
 
 
+@pytest.mark.parametrize("missing_usage", [True, False])
 def test_agent_studio_stream_emits_approval_card_for_default_tier_2_mcp_tool(
-    client, monkeypatch
+    client, monkeypatch, missing_usage
 ):
     from langchain_core.messages import AIMessage
     from langchain_core.outputs import ChatGeneration, ChatResult
@@ -518,7 +528,7 @@ def test_agent_studio_stream_emits_approval_card_for_default_tier_2_mcp_tool(
                             "id": "call_mcp_1",
                         }
                     ],
-                    usage_metadata={"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
+                    usage_metadata=None if missing_usage else {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
                 )
                 return ChatResult(generations=[ChatGeneration(message=msg)])
             return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
@@ -579,6 +589,12 @@ def test_agent_studio_stream_emits_approval_card_for_default_tier_2_mcp_tool(
     assert dones[-1]["status"] == "interrupted"
     fake_client.call_tool.assert_not_called()
 
+    assert dones[-1]["usage_estimated"] is missing_usage
+    if missing_usage:
+        assert dones[-1]["tokensUsed"] > 10
+    else:
+        assert dones[-1]["tokensUsed"] == 20
+
     # Approving resumes execution and invokes the external MCP client
     approve_res = client.post(
         "/chat/approval",
@@ -592,5 +608,18 @@ def test_agent_studio_stream_emits_approval_card_for_default_tier_2_mcp_tool(
 
     fake_client.call_tool.assert_called_once_with("ext_agent_mcp_call", {"payload": "hello"})
     assert len(resume_results) >= 1
+    assert resume_results[0]["toolCallId"] == action_calls[0]["actionId"]
+    assert resume_results[0]["status"] == "completed"
     assert "remote mcp ok" in resume_results[0]["output"]
     assert resume_dones[-1]["status"] == "completed"
+
+
+def test_shared_runtime_excludes_host_tools_and_stdio(monkeypatch):
+    from app.ai.graph.agent import get_agent_tools
+    monkeypatch.delenv("GPTCRAFT_SINGLE_OPERATOR", raising=False)
+    assert not {"read_workspace_file", "run_terminal_command", "edit_workspace_file"} & {
+        tool.name for tool in get_agent_tools()
+    }
+    with patch("app.ai.mcp.manager.StdioMCPClient") as client:
+        assert MCPManager().register_server("local", {"transport": "stdio"}) == []
+        client.assert_not_called()

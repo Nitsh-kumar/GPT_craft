@@ -4,7 +4,7 @@
 
 Reconciliation against the shipped v1 implementation:
 
-- **Checkpointer (`backend/app/ai/graph/checkpointer.py`)**: Replaced the planned `SqliteSaver` / `PostgresSaver` with the custom SQLAlchemy ORM `SQLAlchemyCheckpointSaver` backed by `agent_checkpoints`, `agent_checkpoint_blobs`, and `agent_checkpoint_writes` (supporting both SQLite and PostgreSQL, with PostgreSQL RLS enabled by `backend/app/db/migrate.py`). Pending approval metadata is persisted in `agent_approvals` (`AgentApproval`) and exposed for UI recovery via `GET /chat/{conversation_id}/approval`.
+- **Checkpointer (`backend/app/ai/graph/checkpointer.py`)**: Replaced the planned `SqliteSaver` / `PostgresSaver` with the custom SQLAlchemy ORM `SQLAlchemyCheckpointSaver` backed by `agent_checkpoints`, `agent_checkpoint_blobs`, and `agent_checkpoint_writes` (using PostgreSQL, with PostgreSQL RLS enabled by `backend/app/db/migrate.py`). Pending approval metadata is persisted in `agent_approvals` (`AgentApproval`) and exposed for UI recovery via `GET /chat/{conversation_id}/approval`.
 - **Actual `approval_required` & `done` Payloads (`backend/app/services/chat.py`, `backend/app/schemas/chat.py`)**:
   - `approval_required` emits `actionId`, `tool`, `toolName` (both keys emitted; `tool` matches `frontend/src/types/index.ts`), integer `tier` (e.g. `2`, not a `"Tier 2"` string `capabilityTier`), `parameters`, `rationale`, and `diff`.
   - When a turn interrupts for approval, `ChatService._run_graph_stream` settles token usage incurred so far and emits `event: done` with `status: "interrupted"`, `actionId`, `totalSteps`, `conversationId`, `tokensUsed`, `tokensRemaining`, `modelUsed`, and `modeUsed`. When a turn finishes without interruption, `event: done` emits `status: "completed"` along with `usage_estimated` (snake_case).
@@ -17,7 +17,7 @@ Reconciliation against the shipped v1 implementation:
 When an autonomous personal agent undertakes workspace mutations (Tier 2) or destructive operations (Tier 3), it must pause safely for user confirmation. Brittle agents often rely on client-side polling, loose websockets, or in-memory state that vanishes if a browser tab is closed or the server restarts.
 
 ## Decision
-1. **Engine**: Use LangGraph's native `interrupt()` function inside tool execution nodes, paired with a database state checkpointer (`SqliteSaver` in development, `PostgresSaver` in production).
+1. **Engine**: Use LangGraph's native `interrupt()` function inside tool execution nodes, paired with a database state checkpointer (the PostgreSQL-backed SQLAlchemy saver).
 2. **Payload**: The `approval_required` SSE event envelope delivers:
    - `actionId`: Unique UUID string.
    - `toolName`: Targeted tool identifier.

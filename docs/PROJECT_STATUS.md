@@ -18,7 +18,7 @@ GPTCraft is transitioning from a conversational AI workbench into an **operator-
 - Database-backed UTC token reservations, daily request admission, fixed-minute burst limits, `409` duplicate `request_id` rejection, and idempotent settlement (`DailyQuota`, `QuotaReservation` in `backend/app/db/crud_token.py`).
 - Canonical `free`, `super`, and `hyper` plan hierarchy (`docs/adr/0001-canonical-plan-hierarchy.md`); public plan upgrades (`POST /auth/plan`) disabled (`403`) pending verified billing.
 - Canonical Groq model IDs (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`) with documented legacy aliases (`backend/app/ai/llm.py`); no canned fallback text in production flows.
-- Offline test suite, SHA-256 hashed Python lockfiles (`backend/requirements.lock` and dev lockfile), explicit pre-deploy migration (`python -m app.db.migrate`), and GitHub Actions verification workflow (`.github/workflows/verify.yml`).
+- PostgreSQL-only runtime and test suite with offline providers, Python 3.14 with uv (`backend/pyproject.toml` and `backend/uv.lock`), explicit pre-deploy migration (`uv run --locked --no-dev python -m app.db.migrate`), and GitHub Actions verification workflow (`.github/workflows/verify.yml`).
 - SQL + regex heuristic user personalization and memory (`UserPreferences`, `UserMemory` in `backend/app/services/memory.py`) with `/memory/preferences`, `/memory`, and `/memory/{memory_id}` endpoints (`backend/app/api/routes/memory.py`) and React 19 `PersonalizationModal`. (Mem0 is used **only** for the `.agents/` developer harness, not runtime user memory.)
 
 ### Agent Studio Workbench & Durable Execution (Epic #11 / PR #29)
@@ -46,12 +46,16 @@ Implemented on `staging` against [`docs/specs/personal_agent_platform_spec.md`](
 
 ---
 
+## Database isolation limits
+
+PostgreSQL is required in development, CI, and production. SQLite files are not imported automatically. The current owner connection bypasses RLS. Shared deployment still needs a restricted runtime role with tenant policies, checkpoint ownership and deletion guarantees, and cross-tenant tests under that role. See the [production readiness review](PRODUCTION_READINESS_2026-12-18.md).
+
 ## Release Gates Before `main` Promotion
 
-- Run the maintenance-window migration (`python -m app.db.migrate`) and operator smoke checks documented in [OPERATIONS.md](OPERATIONS.md).
-- Confirm hosted GitHub Actions pass and configure branch protection requiring **Backend (sqlite)**, **Backend (postgres)**, **Frontend**, **Browser contracts**, and **Windows hook** (`#25`).
+- Run the maintenance-window migration (`uv run --locked --no-dev python -m app.db.migrate`) and operator smoke checks documented in [OPERATIONS.md](OPERATIONS.md).
+- Verify the required GitHub Actions checks and [manual Vercel release gates](OPERATIONS.md#vercel) before promotion. The release job also requires the Trivy dependency scan.
 - Validate Antigravity (AGY) CLI harness and `SessionStart` hook behavior (`scripts/check-harness.ps1`, `scripts/test-session-hook.ps1`, `#24`).
-- Keep optional PaaS auto-deployments held on `staging` (`"git": { "deploymentEnabled": false }` in `vercel.json` and `frontend/vercel.json`, and `main`-only triggers for Cloudflare Workers `gpt-craft-backend`).
+- Keep Vercel automatic Git deployments disabled and disconnect unused provider build triggers for Vercel-only hosting.
 
 ---
 

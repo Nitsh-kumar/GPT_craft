@@ -4,20 +4,17 @@ This document is the single source of truth for GPTCraft runtime setup, cloud-ag
 
 ## Runtime and installation
 
-Use Python 3.12 (see [`.python-version`](../.python-version)) and Node 24.
+Use uv with Python 3.14 (see [`.python-version`](../backend/.python-version)) and Node 24.
 
 ### Development setup
 
-From `backend/`, create `.venv`, install pinned development and runtime dependencies with hash verification, and initialize the schema:
+Run the following from the repo root after configuring `backend/.env`. uv selects Python 3.14 and creates `backend/.venv` on Windows and POSIX.
 
 ```powershell
 cd backend
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-dev.lock
-.\.venv\Scripts\python.exe -m app.db.migrate
+uv sync --locked
+uv run --locked python -m app.db.migrate
 ```
-
-On POSIX shells, use `.venv/bin/python -m pip install --require-hashes -r requirements-dev.lock` and `.venv/bin/python -m app.db.migrate`. Use the virtual-environment Python for all subsequent backend commands.
 
 From `frontend/`, install Node dependencies cleanly from the lockfile:
 
@@ -28,20 +25,11 @@ npm ci
 
 ### Production runtime setup
 
-Runtime dependencies are pinned with SHA-256 hashes in [`backend/requirements.lock`](../backend/requirements.lock) (excluding test-only packages such as `pytest`). Install production environments directly from the hashed runtime lockfile:
-
-```bash
-# From repo root:
-python -m pip install --require-hashes -r backend/requirements.lock
-# Or from backend/:
-python -m pip install --require-hashes -r requirements.lock
-```
-
-Root [`requirements.txt`](../requirements.txt) (`-r backend/requirements.lock`) and [`backend/requirements.txt`](../backend/requirements.txt) (`-r requirements.lock`) serve solely as buildpack pointers for optional PaaS adapters.
+Ship `backend/` including [`pyproject.toml`](../backend/pyproject.toml), [`uv.lock`](../backend/uv.lock), and [`.python-version`](../backend/.python-version). From `backend/` run `uv sync --locked --no-dev` to install runtime packages only. Keep `--no-dev` on production `uv run` commands.
 
 ### Dependency updates
 
-To update Python dependencies, edit [`backend/requirements.in`](../backend/requirements.in) (and [`backend/requirements-dev.in`](../backend/requirements-dev.in) if test tooling changes). Regenerate both hashed lockfiles with `uv pip compile --python-version 3.12 --universal --generate-hashes` (matching the exact compile commands recorded in the header comments of [`backend/requirements.lock`](../backend/requirements.lock) and the dev lockfile, constraining dev resolution against `backend/requirements.lock`), perform a clean `python -m pip install --require-hashes -r requirements-dev.lock` install, and run full-stack verification. Never hand-edit hashes.
+From `backend/` use `uv add <package>` for runtime dependencies or `uv add --dev <package>` for test tools. Use `uv lock --upgrade-package <package>` for targeted upgrades or `uv lock --upgrade` for all compatible upgrades. Review the lockfile changes, run `uv sync --locked` and full-stack verification, then commit both project metadata and lockfile changes. uv records SHA-256 artifact hashes in the lockfile.
 
 ## Primary deployment: Cloud-agnostic self-hosted
 
@@ -49,12 +37,13 @@ GPTCraft is designed for cloud-agnostic self-hosted deployment as an operator-ho
 
 ### Topology and reverse proxy
 
-1. **Backend ASGI service**: Run `uvicorn app.main:app` from `backend/` using the production runtime environment. Keep provider keys and signing secrets strictly on the backend.
-2. **Database (PostgreSQL + RLS)**: Connect using privileged **backend database owner** credentials. Application code enforces `user_id` ownership across all user data, memories, checkpoints, and pending approvals; PostgreSQL RLS is enabled on all internal tables with no public browser Data API policies.
+1. **Backend ASGI service**: Run `uv run --locked --no-dev python -m uvicorn app.main:app` from `backend/` using the production runtime environment. Keep provider keys and signing secrets strictly on the backend.
+2. **Database (PostgreSQL + RLS)**: Connect using privileged **backend database owner** credentials. Application code must check `user_id` ownership before accessing tenant data. Checkpoint storage relies on the caller to authorize the conversation ID. PostgreSQL RLS is enabled on all internal tables with no public browser Data API policies. The owner bypasses RLS, so these settings alone do not enforce tenant isolation for application queries.
 3. **Frontend SPA**: Build static assets from `frontend/`:
    ```bash
    cd frontend
    npm ci
+   npm run typecheck
    npm run lint
    npm run build
    ```
@@ -64,7 +53,7 @@ GPTCraft is designed for cloud-agnostic self-hosted deployment as an operator-ho
 ### Environment configuration
 
 - **Backend ([`backend/.env.example`](../backend/.env.example), [`backend/app/core/config.py`](../backend/app/core/config.py))**:
-  - `DATABASE_URL`: PostgreSQL connection URL (`postgres://` and `postgresql://` normalize to `postgresql+psycopg2://` in [`backend/app/db/session.py`](../backend/app/db/session.py)).
+  - `DATABASE_URL`: Required PostgreSQL connection URL (`postgres://` and `postgresql://` normalize to `postgresql+psycopg2://` in [`backend/app/core/config.py`](../backend/app/core/config.py)).
   - `SECRET_KEY`: Strong random signing key. Startup validation (`validate_runtime_secret_key`) rejects placeholder secrets whenever `DEBUG=False`.
   - `GROQ_API_KEY`: Provider API key (server-side only).
   - `FRONTEND_URL`: Allowed frontend origin for CORS and OAuth redirects.
@@ -88,7 +77,7 @@ Stop chat traffic, back up the database, and run [`backend/app/db/migrate.py`](.
 
 ```text
 cd backend
-python -m app.db.migrate
+uv run --locked --no-dev python -m app.db.migrate
 ```
 
 - **Idempotency & backfill**: Rerunning preserves existing allowances, reservations, approvals, and checkpoints. On PostgreSQL, `migrate.py` runs `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` via SQLAlchemy `DDL` (`rls_enable_statements`) across all 15 internal tables (`RLS_PROTECTED_MODELS`) with zero public browser policies. It imports the smallest non-negative remaining allowance from duplicate legacy `user_daily_limit` rows, backfills `daily_quotas.requests_used` from retained `user` messages (deleted historical messages cannot be recovered, so historical request counts are a lower bound), adds `agent_approvals.model_used` if missing, and seeds the canonical `free`, `super`, and `hyper` plans (`seed_default_plan`).
@@ -135,17 +124,35 @@ Legacy aliases `llama3-8b-8192`, `gemma-7b-it`, and `mixtral-8x7b-32768` resolve
 
 ## Verification and CI checks
 
-### Full-stack verification
+### Local PostgreSQL with Podman
+
+Use PowerShell 7.2+ from the repository root. On Windows, start a Podman machine first. For WSL 2, set `$env:CONTAINERS_MACHINE_PROVIDER = 'wsl'`, run `podman machine init gptcraft` once, then `podman machine start gptcraft`. On Linux use rootless Podman with cgroup v2.
+
+```powershell
+./scripts/postgres.ps1 -Mode Test    # Disposable PostgreSQL and backend pytest, also used in CI
+./scripts/postgres.ps1 -Mode Verify  # Disposable PostgreSQL and the full verification script
+./scripts/postgres.ps1 -Mode Dev     # Set DATABASE_URL in this same shell for local development
+```
+
+Each test run creates a separate `gptcraft_test` container, sets `GPTCRAFT_TEST_DATABASE_URL` temporarily and removes the container on exit. Development uses `gptcraft-postgres`, database `gptcraft` and volume `gptcraft-pg16`. Supply a local signing secret, then run `uv run --locked python -m app.db.migrate` from `backend/` before starting the API. Run Dev again in each new shell. Stop with `podman stop gptcraft-postgres` and, for a dedicated Windows VM, `podman machine stop gptcraft`. Keep the container and volume together. The randomly generated credentials are held in container metadata, accessible to local Podman operators. Never use them for hosted environments.
+
+PostgreSQL 16 Alpine runs with a 384 MiB memory limit, one CPU, 32 MiB shared buffers and a dynamic localhost port. The app role owns its database without cluster superuser privileges. This remains a local owner setup and does not validate restricted-role tenant isolation. On the isolated GitHub runner, CI also verifies test cleanup, fresh migration, persistence of the seeded plan across a development container restart and a repeated migration.
+
+### Full-stack verification with an existing PostgreSQL server
+
+Create a dedicated PostgreSQL 16+ database such as `gptcraft_test`. Give the test role permission to create schemas there. Set `GPTCRAFT_TEST_DATABASE_URL` in the shell before running pytest or the verification script. Use a direct `postgresql://` connection with a database name ending in `_test` and keep credentials outside Git. The suite creates a unique schema per run, recreates tables inside it, and drops that schema on completion.
+
+```powershell
+$env:GPTCRAFT_TEST_DATABASE_URL = "postgresql://gptcraft@127.0.0.1:5432/gptcraft_test"
+```
 
 - **Windows**:
   ```powershell
   powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
   ```
-  Runs harness drift checks (`scripts/check-harness.ps1`), session-hook checks (`scripts/test-session-hook.ps1`), backend `pytest`, and frontend `npm run test:unit`, `npm run lint`, `npm test`, and `npm run build` ([`scripts/verify.ps1`](../scripts/verify.ps1)).
+  Runs harness drift checks (`scripts/check-harness.ps1`), session-hook checks (`scripts/test-session-hook.ps1`), backend `pytest`, and frontend `npm run test:unit`, `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build` ([`scripts/verify.ps1`](../scripts/verify.ps1)).
 - **POSIX**:
-  From `backend/`, run `.venv/bin/python -m pytest -q`. From `frontend/`, run `npm run lint`, `npm run test:unit`, `npm test`, and `npm run build`.
-- **PostgreSQL test coverage**:
-  Set `GPTCRAFT_TEST_DATABASE_URL` to a dedicated test PostgreSQL database containing `test` in its name. Tests recreate tables in that database; never point it at a production database.
+  From `backend/`, run `uv run --locked python -m pytest -q`. From `frontend/`, run `npm run typecheck`, `npm run lint`, `npm run test:unit`, `npm test`, and `npm run build`.
 
 ### Harness and session-hook checks
 
@@ -172,14 +179,15 @@ On Linux CI, pass `--with-deps chromium`. The Playwright suite starts its own Vi
 
 ### GitHub Actions checks
 
-[`.github/workflows/verify.yml`](../.github/workflows/verify.yml) exposes five required check names:
-- **Backend (sqlite)**
+[`.github/workflows/verify.yml`](../.github/workflows/verify.yml) exposes four required check names:
 - **Backend (postgres)**
 - **Frontend**
 - **Browser contracts**
 - **Windows hook**
 
-Require these exact check names in repository branch protection after a successful PR run.
+Require these exact GitHub Actions checks on both `main` and `staging`. Require an up-to-date PR and resolved conversations, block force pushes and deletions, and allow solo development without a second reviewer. Verify runs on PRs, pushes to either branch and manual dispatch. Weekly Dependabot updates for action pins target staging once the configuration reaches main.
+
+**Trivy dependency scan** checks both lockfiles including development dependencies for fixable high and critical vulnerabilities. Update the Trivy release and Linux archive digest together. Add the check to branch rules only after its first successful hosted run. It also gates Vercel deployment.
 
 ## Branching, staging, and promotion
 
@@ -188,7 +196,7 @@ Development follows a three-tier integration flow (`feature -> staging -> main`)
 1. **Feature branches (`feat/...`, `fix/...`)**: Open PRs against `staging`, gated by the `Verify` GitHub Actions workflow.
 2. **Staging soak**: Run full-stack checks (`scripts/verify.ps1`, `scripts/check-harness.ps1`, `scripts/test-session-hook.ps1`) and operator smoke checks on `staging`.
 3. **Release PR (`staging -> main`)**: Open a release PR after staging soak passes.
-4. **Maintenance-window promotion**: Stop traffic, back up the database, run `python -m app.db.migrate`, promote `staging` to `main`, deploy the new backend/frontend artifacts, and run post-deploy smoke checks.
+4. **Maintenance-window promotion**: Stop traffic, back up the database, run `uv run --locked --no-dev python -m app.db.migrate`, promote `staging` to `main`, deploy the new backend/frontend artifacts, and run post-deploy smoke checks.
 
 Before promotion or immediately after deploy, confirm: schema migration succeeded, all hosted CI checks passed, `GET /health` returns healthy JSON, `GET /chat/models` returns the model catalog, unauthenticated `POST /chat` returns `401` rather than SPA HTML, real sign-in and real chat work, displayed model identity matches the resolved Groq ID, quota settlement updates accurately, and Stop/disconnect cancellation halts upstream generation through the deployed proxy.
 
@@ -198,10 +206,29 @@ Self-hosted ASGI + PostgreSQL + static SPA is the primary deployment target. The
 
 ### Vercel
 
-- **Root full-stack config ([`vercel.json`](../vercel.json), [`api/index.py`](../api/index.py))**: Builds `frontend/` into `public/` (`npm ci && npm run lint && npm run build -- --outDir ../public`), serves static SPA assets, and routes `/auth/(.*)`, `/chat`, `/chat/(.*)`, `/memory`, `/memory/(.*)`, `/health`, `/docs`, and `/openapi.json` to the Python ASGI entrypoint `api/index.py` (`maxDuration: 300`, `includeFiles: "backend/**"`). Root [`requirements.txt`](../requirements.txt) points Vercel's Python builder to `backend/requirements.lock`. Import with the **Other** framework preset (not the FastAPI preset) so SPA routing and API routes stay intact.
+Use Hobby only for personal, non-commercial projects within its [free limits](https://vercel.com/docs/plans/hobby). Leave both Git auto-deployments off. Choose the repository root and **Other** preset for the full-stack project. Set production application secrets in Vercel as above. Use same-origin API requests. Confirm the project, database, backup and recovery plan before approving any deployment.
+
+1. In GitHub Settings → Environments, restrict `vercel-production` to the `main` branch and require operator approval. For a solo repository, allow the operator to approve their own runs. Set environment secrets `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID` and `VERCEL_TOKEN` for that project. For protected deployment URLs set `VERCEL_AUTOMATION_BYPASS_SECRET` from [Vercel's automation settings](https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/protection-bypass-automation). Keep app credentials out of Actions.
+2. Follow the maintenance window above. Migrate with the exact candidate code and keep traffic stopped. After promotion to main, run **Actions → Verify → Run workflow** on main and select **Deploy main to Vercel**. Ordinary pushes, PRs and unchecked dispatches only verify. Approve the environment after confirming the SHA, migration and backup. The workflow never runs production migrations.
+3. The CLI stages a production build without assigning domains. [Smoke checks](../scripts/smoke-vercel.mjs) require the SPA, healthy JSON, a nonempty model catalog and an anonymous chat rejection. Redirects and HTML returned for API routes fail verification. Promotion requires the same main SHA. If staging fails, inspect the run and Vercel deployment before retrying.
+4. Check the production domain and complete the operator checks above before restoring traffic. On failure keep traffic stopped, follow the database reconciliation procedure, then restore the compatible previous deployment through Vercel Instant Rollback. Recheck the domain before reopening. A domain rollback cannot undo a database migration.
+
+- **Root full-stack config** uses [`vercel.json`](../vercel.json) with the **Other** framework preset. It builds `frontend/` into `public/` and routes API calls to [`api/index.py`](../api/index.py). For this adapter only, prepare a clean deployment checkout before uploading it so the [Vercel Python builder](https://vercel.com/docs/functions/runtimes/python) can read the backend metadata at the deployment root. Run this from the checkout root and leave the generated copies uncommitted.
+
+  ```powershell
+  Copy-Item -LiteralPath backend/pyproject.toml, backend/uv.lock, backend/.python-version -Destination .
+  ```
 - **Static frontend config ([`frontend/vercel.json`](../frontend/vercel.json))**: Optional Vite SPA-only deployment configuration with SPA catch-all rewrites.
 - **Held auto-deployments**: Both `vercel.json` and `frontend/vercel.json` set `"git": { "deploymentEnabled": false }` so pushes do not bypass the `staging -> main` promotion gate.
 
 ### Cloudflare Workers
 
-- **`gpt-craft-backend`**: Optional Cloudflare Workers backend adapter. Manage build triggers in the Cloudflare dashboard so only approved `main` promotions deploy.
+- **`gpt-craft-backend`**: For Vercel-only hosting disconnect this Worker's Git build in Cloudflare → Workers & Pages → Settings → Builds. Check for existing traffic and data before retiring any Cloudflare or Railway project.
+
+## Agent runtime defaults
+
+Leave `GPTCRAFT_SINGLE_OPERATOR=false` on shared hosts. The default excludes built-in workspace tools from the graph and blocks registration of local stdio MCP servers. Set it to `true` only for a trusted single-operator workspace. Restart the backend after changing it. This setting grants access to the host. Per-session isolation remains tracked in #38. Review configured remote MCP services independently.
+
+MCP tiers accept integer values 1, 2 and 3. Other values require approval under Tier 2. Tool error details stay out of model context. Workspace searches stop at 5,000 entries, 4 MiB of input, an oversized line, cancellation or 200 matches. The response identifies partial results.
+
+Agent `action_result` events retain `actionId` and include `toolCallId` for correlation with the original call plus `status` (completed, rejected or failed). On interruption, `done.usage_estimated` follows the same accounting policy as completion. Usage is summed across model steps in a generation. When any step lacks usage, retain the reservation.

@@ -106,3 +106,14 @@ test('readAgentStream rejects error envelope and cleans up reader in finally', a
   assert.equal(cancelCalls, 1);
   assert.equal(releaseCalls, 1);
 });
+
+test('agent streams reject late tokens and duplicate completion before dispatch', async () => {
+  const end = 'event: done\ndata: {"conversationId":"1"}\n\n';
+  for (const late of [end, 'event: token\ndata: {"token":"late"}\n\n']) {
+    const seen: string[] = [];
+    await assert.rejects(readAgentStream(stream(end + late), {
+      onEvent: event => seen.push(event.type),
+    }), /after completion/);
+    assert.deepEqual(seen, ['done']);
+  }
+});

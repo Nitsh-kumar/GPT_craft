@@ -97,6 +97,7 @@ export async function readAgentStream(
       if (buffer.length > 1_000_000) throw new Error('Chat stream frame is too large.');
 
       for (const event of events) {
+        if (sawDone) throw new Error('Unexpected event after completion.');
         onEvent?.(event);
         if (event.type === 'chunk') {
           onChunk?.(event.content);

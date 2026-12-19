@@ -9,6 +9,7 @@ import type {
 function isActionResultError(output: string, exitCode?: number): boolean {
   return (
     (exitCode !== undefined && exitCode !== 0) ||
+    output.startsWith('Error from MCP server') ||
     output.startsWith('Error:') ||
     output.includes('Traceback (most recent call last)')
   );
@@ -44,10 +45,11 @@ export function applyAgentSseEvent(
   }
   if (event.type === 'action_result') {
     const currentActions = msg.actions || [];
-    const idx = currentActions.findIndex((a) => a.actionId === event.actionId);
+    const idx = currentActions.findIndex((a) => a.actionId === (event.toolCallId ?? event.actionId));
     const isError = isActionResultError(event.output, event.exitCode);
     const resolvedStatus =
-      (event.status as AgentActionTelemetry['status']) || (isError ? 'failed' : 'completed');
+      event.status === 'rejected' || event.output.startsWith('Action rejected')
+        ? 'rejected' : event.status === 'failed' || isError ? 'failed' : 'completed';
 
     if (idx >= 0) {
       const updated = [...currentActions];

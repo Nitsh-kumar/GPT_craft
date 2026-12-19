@@ -117,6 +117,11 @@ def format_mcp_content(result: Any) -> str:
     return str(result)
 
 
+def resolve_capability_tier(value: object) -> int:
+    """Only explicit integer tiers can grant read-only auto-execution."""
+    return value if type(value) is int and value in (1, 2, 3) else 2
+
+
 def mcp_tool_to_structured_tool(
     client: Any,
     tool_info: Dict[str, Any],
@@ -133,12 +138,7 @@ def mcp_tool_to_structured_tool(
     description = tool_info.get("description") or f"MCP tool from server '{server_name}'"
     input_schema = tool_info.get("inputSchema", {})
 
-    try:
-        resolved_tier = int(capability_tier)
-    except (TypeError, ValueError):
-        resolved_tier = 2
-    if resolved_tier not in (1, 2, 3):
-        resolved_tier = 2
+    resolved_tier = resolve_capability_tier(capability_tier)
 
     args_model = json_schema_to_pydantic_model(name, input_schema)
 
@@ -163,27 +163,27 @@ def mcp_tool_to_structured_tool(
             decision = str(resume_payload.get("decision") or "").strip().lower()
             if decision == "reject":
                 feedback = resume_payload.get("feedback") or "Action rejected by user"
-                return f"Action rejected by user. Feedback: {feedback}"
+                return truncate_tool_output(f"Action rejected by user. Feedback: {feedback}")
 
             if decision == "modify":
                 modified_params = resume_payload.get("modifiedParams") or {}
                 if isinstance(modified_params, dict):
                     final_args.update(modified_params)
             elif decision != "approve":
-                return f"Action rejected: approval decision '{decision or 'missing'}' is not approved."
+                return "Action rejected: invalid approval decision."
 
         try:
             raw_result = client.call_tool(name, final_args)
             return truncate_tool_output(format_mcp_content(raw_result))
         except Exception as exc:
-            err_msg = str(exc)
+            err_msg = "Request timed out" if isinstance(exc, TimeoutError) else "Tool execution failed"
             logger.error(
                 "Error executing MCP tool '%s' on server '%s': %s",
                 name,
                 server_name,
                 err_msg,
             )
-            return f"Error from MCP server '{server_name}': {err_msg}"
+            return truncate_tool_output(f"Error from MCP server '{server_name}': {err_msg}")
 
     run_mcp_tool.__doc__ = description
 

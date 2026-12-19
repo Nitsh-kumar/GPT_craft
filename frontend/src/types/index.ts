@@ -17,6 +17,7 @@ export type SseEventEnvelope =
     }
   | {
       type: 'action_result';
+      toolCallId?: string;
       actionId: string;
       tool: string;
       output: string;
@@ -31,6 +32,7 @@ export type SseEventEnvelope =
       status?: string;
       totalSteps?: number;
       conversationId?: string;
+      usageEstimated?: boolean;
       tokensUsed?: number;
       tokensRemaining?: number;
       modelUsed?: string;
@@ -73,7 +75,7 @@ export interface AgentActionTelemetry {
   args: Record<string, unknown>;
   tier: number;
   output?: string;
-  status?: 'running' | 'completed' | 'failed' | 'aborted';
+  status?: 'running' | 'completed' | 'failed' | 'aborted' | 'rejected';
   durationMs?: number;
   startTime?: number;
   exitCode?: number;

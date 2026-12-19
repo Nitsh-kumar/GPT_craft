@@ -34,7 +34,7 @@ try {
         if ($testing -or $label -ne 'dev16') { throw "Refusing to reuse unrelated container $name" }
         Invoke-PostgresPodman start $name | Out-Null
     } elseif ($LASTEXITCODE -eq 1) {
-        $options = if ($testing) {
+        [string[]]$options = if ($testing) {
             @('--rm')
         } else {
             & $podman volume exists gptcraft-pg16

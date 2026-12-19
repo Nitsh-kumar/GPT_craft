@@ -6,7 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$podman = (Get-Command podman -CommandType Application -ErrorAction SilentlyContinue).Source
+$podman = (Get-Command podman -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (!$podman -and $IsWindows) { $podman = "$env:LOCALAPPDATA/Programs/Podman/podman.exe" }
 if (!$podman -or !(Test-Path -LiteralPath $podman)) { throw 'Install Podman first.' }
 

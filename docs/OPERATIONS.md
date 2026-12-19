@@ -124,7 +124,21 @@ Legacy aliases `llama3-8b-8192`, `gemma-7b-it`, and `mixtral-8x7b-32768` resolve
 
 ## Verification and CI checks
 
-### Full-stack verification
+### Local PostgreSQL with Podman
+
+Use PowerShell 7.2+ from the repository root. On Windows, start a Podman machine first. For WSL 2, set `$env:CONTAINERS_MACHINE_PROVIDER = 'wsl'`, run `podman machine init gptcraft` once, then `podman machine start gptcraft`. On Linux use rootless Podman with cgroup v2.
+
+```powershell
+./scripts/postgres.ps1 -Mode Test    # Disposable PostgreSQL and backend pytest, also used in CI
+./scripts/postgres.ps1 -Mode Verify  # Disposable PostgreSQL and the full verification script
+./scripts/postgres.ps1 -Mode Dev     # Set DATABASE_URL in this same shell for local development
+```
+
+Each test run creates a separate `gptcraft_test` container, sets `GPTCRAFT_TEST_DATABASE_URL` temporarily and removes the container on exit. Development uses `gptcraft-postgres`, database `gptcraft` and volume `gptcraft-pg16`. Supply a local signing secret, then run `uv run --locked python -m app.db.migrate` from `backend/` before starting the API. Run Dev again in each new shell. Stop with `podman stop gptcraft-postgres` and, for a dedicated Windows VM, `podman machine stop gptcraft`. Keep the container and volume together. The randomly generated credentials are held in container metadata, accessible to local Podman operators. Never use them for hosted environments.
+
+PostgreSQL 16 Alpine runs with a 384 MiB memory limit, one CPU, 32 MiB shared buffers and a dynamic localhost port. The app role owns its database without cluster superuser privileges. This remains a local owner setup and does not validate restricted-role tenant isolation.
+
+### Full-stack verification with an existing PostgreSQL server
 
 Create a dedicated PostgreSQL 16+ database such as `gptcraft_test`. Give the test role permission to create schemas there. Set `GPTCRAFT_TEST_DATABASE_URL` in the shell before running pytest or the verification script. Use a direct `postgresql://` connection with a database name ending in `_test` and keep credentials outside Git. The suite creates a unique schema per run, recreates tables inside it, and drops that schema on completion.
 

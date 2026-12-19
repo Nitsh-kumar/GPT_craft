@@ -33,6 +33,29 @@ jobs:
       - name: Offline backend tests with Podman PostgreSQL
         shell: pwsh
         run: ./scripts/postgres.ps1 -Mode Test
+      - name: Check fresh migration and development database restart
+        working-directory: backend
+        shell: pwsh
+        run: |
+          if (podman ps -a --filter name=gptcraft-test- --format '{{.Names}}') {
+            throw 'Test container was not removed'
+          }
+          ../scripts/postgres.ps1 -Mode Dev
+          $env:SECRET_KEY = [guid]::NewGuid().ToString('N')
+          try {
+            uv run --locked python -m app.db.migrate
+            if ($LASTEXITCODE) { throw 'Fresh migration failed' }
+            podman stop gptcraft-postgres
+            if ($LASTEXITCODE) { throw 'Database stop failed' }
+            ../scripts/postgres.ps1 -Mode Dev
+            $seed = podman exec gptcraft-postgres psql -XAt -U gptcraft -d gptcraft -c "SELECT name FROM plans WHERE name='free'"
+            if ($LASTEXITCODE -or $seed -ne 'free') { throw 'Expected the seeded plan after restart' }
+            uv run --locked python -m app.db.migrate
+            if ($LASTEXITCODE) { throw 'Repeated migration failed' }
+            podman stats --no-stream --format '{{.Name}} {{.MemUsage}}' gptcraft-postgres
+          } finally {
+            podman stop gptcraft-postgres
+          }
   frontend:
     name: Frontend
     runs-on: ubuntu-latest

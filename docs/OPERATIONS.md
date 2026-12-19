@@ -136,7 +136,7 @@ Use PowerShell 7.2+ from the repository root. On Windows, start a Podman machine
 
 Each test run creates a separate `gptcraft_test` container, sets `GPTCRAFT_TEST_DATABASE_URL` temporarily and removes the container on exit. Development uses `gptcraft-postgres`, database `gptcraft` and volume `gptcraft-pg16`. Supply a local signing secret, then run `uv run --locked python -m app.db.migrate` from `backend/` before starting the API. Run Dev again in each new shell. Stop with `podman stop gptcraft-postgres` and, for a dedicated Windows VM, `podman machine stop gptcraft`. Keep the container and volume together. The randomly generated credentials are held in container metadata, accessible to local Podman operators. Never use them for hosted environments.
 
-PostgreSQL 16 Alpine runs with a 384 MiB memory limit, one CPU, 32 MiB shared buffers and a dynamic localhost port. The app role owns its database without cluster superuser privileges. This remains a local owner setup and does not validate restricted-role tenant isolation.
+PostgreSQL 16 Alpine runs with a 384 MiB memory limit, one CPU, 32 MiB shared buffers and a dynamic localhost port. The app role owns its database without cluster superuser privileges. This remains a local owner setup and does not validate restricted-role tenant isolation. On the isolated GitHub runner, CI also verifies test cleanup, fresh migration, persistence of the seeded plan across a development container restart and a repeated migration.
 
 ### Full-stack verification with an existing PostgreSQL server
 

@@ -11,6 +11,7 @@ from app.ai.graph.checkpointer import SQLAlchemyCheckpointSaver
 from app.ai.graph.state import AgentState
 from app.ai.llm import get_llm, CRAFT_MODES
 from app.ai.mcp import mcp_manager
+from app.ai.mcp.manager import host_tools_enabled
 from app.ai.tools.workspace import TIER_1_TOOLS, TIER_2_TOOLS
 from app.core.config import get_settings
 
@@ -25,7 +26,8 @@ def get_agent_tools():
     except Exception:
         mcp_tools = []
     seen = {t.name for t in tools}
-    return tools + [t for t in mcp_tools if t.name not in seen]
+    builtins = tools if host_tools_enabled() else []
+    return builtins + [t for t in mcp_tools if t.name not in seen]
 
 # Maximum messages kept in the sliding context window (plus system prompt)
 MAX_CONTEXT_MESSAGES = 10

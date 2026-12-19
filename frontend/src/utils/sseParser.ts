@@ -6,6 +6,7 @@ interface RawSsePayload {
   token?: string;
   content?: string;
   actionId?: string;
+  toolCallId?: string;
   tool?: string;
   toolName?: string;
   args?: Record<string, unknown>;
@@ -22,6 +23,7 @@ interface RawSsePayload {
   conversationId?: string | number;
   conversation_id?: string | number;
   tokensUsed?: number;
+  usage_estimated?: boolean;
   tokens_used?: number;
   tokensRemaining?: number;
   tokens_remaining?: number;
@@ -68,6 +70,7 @@ function normalizeEnvelope(eventName: string | null, data: RawSsePayload): SseEv
             : undefined;
       return {
         type: 'action_result',
+        ...(typeof data.toolCallId === 'string' ? { toolCallId: data.toolCallId } : {}),
         actionId: String(data.actionId ?? ''),
         tool: String(data.tool ?? ''),
         output: String(data.output ?? ''),
@@ -83,6 +86,7 @@ function normalizeEnvelope(eventName: string | null, data: RawSsePayload): SseEv
         status: data.status,
         totalSteps: data.totalSteps,
         conversationId: rawConvId !== undefined && rawConvId !== null ? String(rawConvId) : undefined,
+        ...(typeof data.usage_estimated === 'boolean' ? { usageEstimated: data.usage_estimated } : {}),
         tokensUsed: data.tokensUsed ?? data.tokens_used,
         tokensRemaining: data.tokensRemaining ?? data.tokens_remaining,
         modelUsed: data.modelUsed ?? data.model_used,

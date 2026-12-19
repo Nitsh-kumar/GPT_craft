@@ -1,7 +1,10 @@
-from typing import Optional
-from pydantic import ConfigDict, Field, model_validator
-from pydantic_settings import BaseSettings
 from functools import lru_cache
+from typing import Optional
+
+from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic_settings import BaseSettings
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 PLACEHOLDER_SECRET_KEYS = frozenset({
     "",
@@ -29,7 +32,18 @@ class Settings(BaseSettings):
     debug: bool = False
     
     # Database
-    database_url: str = "sqlite:///./app.db"
+    database_url: str
+
+    @field_validator("database_url")
+    @classmethod
+    def validate_database_url(cls, value: str) -> str:
+        try:
+            url = make_url(value)
+        except (ArgumentError, ValueError):
+            raise ValueError("DATABASE_URL must be a PostgreSQL URL") from None
+        if url.drivername not in {"postgres", "postgresql", "postgresql+psycopg2"} or not url.database:
+            raise ValueError("DATABASE_URL must specify a PostgreSQL database")
+        return "postgresql+psycopg2:" + value.split(":", 1)[1]
     
     # Security
     secret_key: str = "your-secret-key-change-in-production"
@@ -59,6 +73,7 @@ class Settings(BaseSettings):
     model_config = ConfigDict(
         env_file=(".env", "backend/.env"),
         case_sensitive=False,
+        hide_input_in_errors=True,
         extra="ignore",
     )
 

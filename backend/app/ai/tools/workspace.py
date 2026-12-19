@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import List, Dict, Optional
 from langchain_core.tools import tool
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
 MAX_TOOL_OUTPUT_CHARS = 4000
@@ -198,7 +199,7 @@ def list_workspace_directory(path: str = ".") -> str:
 
 
 @tool
-def search_workspace_symbols(query: str, path: str = ".") -> str:
+def search_workspace_symbols(query: str, config: RunnableConfig, path: str = ".") -> str:
     """
     Search text files under path for case-insensitive occurrences of query.
     query: string or symbol name to search for
@@ -216,37 +217,70 @@ def search_workspace_symbols(query: str, path: str = ".") -> str:
     matches = []
     query_lower = query.lower()
 
-    if resolved.is_file():
-        file_candidates = [resolved]
-    else:
-        file_candidates = []
-        for curr_root, dirnames, filenames in os.walk(resolved):
-            # Prune ignored directories in-place
-            dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
-            for f in filenames:
-                file_path = Path(curr_root) / f
-                if file_path.suffix.lower() not in IGNORED_FILE_EXTENSIONS:
-                    file_candidates.append(file_path)
+    cancel = config.get("configurable", {}).get("cancel_event")
+    remaining = 4 * 1024 * 1024
+    visited = 0
 
-    for file_path in file_candidates:
+    def partial(reason: str) -> str:
+        return truncate_tool_output(f"Partial results ({reason})\n" + "\n".join(matches))
+
+    pending = [resolved]
+    while pending:
+        if cancel and cancel.is_set():
+            return partial("cancelled")
+        entry = pending.pop()
         try:
-            rel_path = file_path.relative_to(root).as_posix()
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line_idx, line in enumerate(f, start=1):
-                    if query_lower in line.lower():
-                        clean_line = line.strip("\r\n")
-                        matches.append(f"{rel_path}:{line_idx}: {clean_line}")
+            if entry.is_symlink() or not entry.resolve().is_relative_to(root):
+                continue
+            if entry.is_dir():
+                with os.scandir(entry) as children:
+                    for child in children:
+                        if cancel and cancel.is_set():
+                            return partial("cancelled")
+                        visited += 1
+                        if visited > 5000:
+                            return partial("entry limit")
+                        if child.name not in IGNORED_DIRS:
+                            pending.append(Path(child.path))
+                continue
+            if not entry.is_file() or entry.suffix.lower() in IGNORED_FILE_EXTENSIONS:
+                continue
+            with entry.open("rb") as handle:
+                line_number = 0
+                while remaining:
+                    line = handle.readline(min(remaining, 65536))
+                    if not line:
+                        break
+                    remaining -= len(line)
+                    line_number += 1
+                    if cancel and cancel.is_set():
+                        return partial("cancelled")
+                    if len(line) == 65536 and not line.endswith(b"\n"):
+                        return partial("line limit")
+                    text = line.decode("utf-8", errors="ignore").rstrip("\r\n")
+                    if query_lower in text.lower():
+                        matches.append(f"{entry.relative_to(root).as_posix()}:{line_number}: {text}")
                         if len(matches) >= 200:
-                            break
-        except Exception:
+                            return partial("match limit")
+                if not remaining:
+                    return partial("byte limit")
+        except OSError:
             continue
-        if len(matches) >= 200:
-            break
 
     if not matches:
         return f"No matches found for '{query}' in '{path}'."
 
     return truncate_tool_output("\n".join(matches))
+
+
+def _approval_decision(payload: dict) -> dict:
+    try:
+        response = interrupt(payload)
+    except (RuntimeError, KeyError):
+        response = None
+    if isinstance(response, dict) and response.get("decision") in ("approve", "modify", "reject"):
+        return response
+    return {"decision": "reject", "feedback": "Explicit approval required"}
 
 
 @tool
@@ -317,15 +351,8 @@ def edit_workspace_file(
         "diff": diff_text,
     }
 
-    try:
-        resume_payload = interrupt(interrupt_payload)
-    except (RuntimeError, KeyError):
-        # In direct standalone test execution outside LangGraph pregel runner, default to auto-approve
-        resume_payload = {"decision": "approve"}
-    if not isinstance(resume_payload, dict):
-        resume_payload = {}
-
-    decision = str(resume_payload.get("decision", "approve")).lower()
+    resume_payload = _approval_decision(interrupt_payload)
+    decision = resume_payload["decision"]
     if decision == "reject":
         feedback = resume_payload.get("feedback") or "Action rejected by user"
         return f"Action rejected by user. Feedback: {feedback}"
@@ -408,16 +435,8 @@ def run_terminal_command(
         "rationale": rationale,
     }
 
-    try:
-        resume_payload = interrupt(interrupt_payload)
-    except (RuntimeError, KeyError):
-        # In direct standalone test execution outside LangGraph pregel runner, default to auto-approve
-        resume_payload = {"decision": "approve"}
-
-    if not isinstance(resume_payload, dict):
-        resume_payload = {}
-
-    decision = str(resume_payload.get("decision", "approve")).lower()
+    resume_payload = _approval_decision(interrupt_payload)
+    decision = resume_payload["decision"]
     if decision == "reject":
         feedback = resume_payload.get("feedback") or "Action rejected by user"
         return f"Action rejected by user. Feedback: {feedback}"
@@ -447,7 +466,11 @@ def run_terminal_command(
         return f"Error: Failed to resolve workspace root: {str(exc)}"
 
     # Jail guardrail: check for directory traversal outside workspace root
-    tokens = re.split(r"[;&|\s]+", final_command)
+    # Preserve an exact quoted interpreter path containing spaces. Continue
+    # validating every argument and any subsequent command as before.
+    quoted_python = f'"{sys.executable}" '
+    arguments = final_command.removeprefix(quoted_python)
+    tokens = re.split(r"[;&|\s]+", arguments)
     for token in tokens:
         clean = token.strip("\"'`")
         if ".." in clean:

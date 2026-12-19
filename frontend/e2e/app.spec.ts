@@ -95,6 +95,9 @@ test('pre-stream approval failure preserves approval card and allows retry', asy
     'event: done\ndata: {"status":"interrupted","conversationId":"1","modelUsed":"openai/gpt-oss-20b","modeUsed":"agent"}\n\n'
   }));
 
+  await page.route('**/chat/1/approval', route => route.fulfill({ json: {
+    actionId: 'act_retry', tool: 'edit_workspace_file', tier: 2, parameters: {}, rationale: 'Retry',
+  } }));
   let attempts = 0;
   await page.route('**/chat/approval', async route => {
     attempts += 1;
@@ -166,4 +169,98 @@ test('approval premature EOF marks response interrupted and 401 triggers unautho
   await expect(page.getByTestId('approval-card')).toBeVisible();
   await page.getByTestId('approval-approve-btn').click();
   await page.waitForURL('**/login');
+});
+
+test('reopening a conversation restores approval after a user-only history', async ({ page }) => {
+  await page.route('**/chat/conversations', route => route.fulfill({ json: [{ id: 7, title: 'Pending' }] }));
+  await page.route('**/chat/7/history', route => route.fulfill({ json: [
+    { id: 1, role: 'user', content: 'Edit the note', created_at: '2026-01-01T00:00:00Z' },
+  ] }));
+  let pending = true;
+  await page.route('**/chat/approval', route => {
+    pending = false;
+    return route.fulfill({ status: 409, json: { detail: 'Already resolved' } });
+  });
+  await page.route('**/chat/7/approval', route => route.fulfill({ json: !pending ? null : {
+    actionId: 'waiting', tool: 'edit_workspace_file', tier: 2, parameters: {}, rationale: 'Edit',
+  } }));
+  await page.goto('/chat');
+  await page.getByTestId('conversation-item-7').first().click();
+  await expect(page.getByText('Edit the note')).toBeVisible();
+  await expect(page.getByTestId('approval-card')).toHaveCount(1);
+  await page.getByTestId('approval-approve-btn').click();
+  await expect(page.getByTestId('chat-error-banner')).toContainText('Already resolved');
+  await expect(page.getByTestId('approval-card')).toHaveCount(0);
+});
+
+test('failed selection clears the old conversation and prevents sending to the failed ID', async ({ page }) => {
+  await page.route('**/chat/conversations', route => route.fulfill({ json: [
+    {id: 4, title: 'Loaded'}, {id: 5, title: 'Unavailable'},
+  ] }));
+  await page.route('**/chat/4/history', route => route.fulfill({ json: [
+    {id: 1, role: 'user', content: 'First transcript', created_at: '2026-01-01T00:00:00Z'},
+  ] }));
+  await page.route('**/chat/4/approval', route => route.fulfill({ body: 'null', contentType: 'application/json' }));
+  await page.route('**/chat/5/history', route => route.fulfill({ status: 503, json: {} }));
+  await page.goto('/chat');
+  await page.getByTestId('conversation-item-4').first().click();
+  await expect(page.getByText('First transcript')).toBeVisible();
+  await page.getByTestId('conversation-item-5').first().click();
+  await expect(page.getByTestId('chat-error-banner')).toContainText('Failed to load conversation history');
+  await expect(page.getByText('First transcript')).toHaveCount(0);
+  await expect(page.getByTestId('conversation-item-5').first()).not.toHaveAttribute('aria-current', 'page');
+});
+
+test('deleting a loading conversation ignores late history', async ({ page }) => {
+  await page.route('**/chat/conversations', route => route.fulfill({ json: [{id: 8, title: 'Remove'}] }));
+  await page.route('**/chat/8', route => route.fulfill({ json: {} }));
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/chat/8/history', async route => {
+    await delayed;
+    await route.fulfill({ json: [
+      {id: 1, role: 'user', content: 'Deleted history', created_at: '2026-01-01T00:00:00Z'},
+    ] });
+  });
+  await page.route('**/chat/8/approval', route => route.fulfill({ body: 'null', contentType: 'application/json' }));
+  await page.goto('/chat');
+  const request = page.waitForRequest('**/chat/8/history');
+  await page.getByTestId('conversation-item-8').first().click();
+  await request;
+  await page.getByTestId('delete-conversation-8').first().click({ force: true });
+  await expect(page.getByTestId('conversation-item-8')).toHaveCount(0);
+  const history = page.waitForResponse('**/chat/8/history');
+  release();
+  await history;
+  await page.getByTestId('chat-input').fill('New question');
+  await expect(page.getByTestId('send-button')).toBeEnabled();
+  await expect(page.getByText('Deleted history')).toHaveCount(0);
+});
+
+test('rapid selection keeps the latest conversation when the first history finishes last', async ({ page }) => {
+  await page.route('**/chat/conversations', route => route.fulfill({ json: [
+    { id: 10, title: 'Slow' }, { id: 11, title: 'Fast' },
+  ] }));
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/chat/*/history', async route => {
+    const slow = route.request().url().endsWith('/10/history');
+    if (slow) await delayed;
+    await route.fulfill({ json: [{
+      id: slow ? 10 : 11, role: 'user', content: slow ? 'Earlier selection' : 'Latest selection',
+      created_at: '2026-01-01T00:00:00Z',
+    }] });
+  });
+  await page.route('**/chat/*/approval', route => route.fulfill({ body: 'null', contentType: 'application/json' }));
+  await page.goto('/chat');
+  const request = page.waitForRequest('**/chat/10/history');
+  await page.getByTestId('conversation-item-10').first().click();
+  await request;
+  await page.getByTestId('conversation-item-11').first().click();
+  await expect(page.getByText('Latest selection')).toBeVisible();
+  const response = page.waitForResponse('**/chat/10/history');
+  release();
+  await (await response).finished();
+  await expect(page.getByTestId('conversation-item-11').first()).toHaveAttribute('aria-current', 'page');
+  await expect(page.getByText('Latest selection')).toBeVisible();
 });

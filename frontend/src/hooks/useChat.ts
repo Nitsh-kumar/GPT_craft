@@ -20,6 +20,8 @@ export const useChat = () => {
   const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
   
   const selectionRef = useRef(0);
+  const currentIdRef = useRef(currentConversationId);
+  currentIdRef.current = currentConversationId;
   const abortControllerRef = useRef<AbortController | null>(null);
   const messagesRef = useRef<Message[]>(messages);
   messagesRef.current = messages;
@@ -58,14 +60,15 @@ export const useChat = () => {
     abortControllerRef.current = null;
     setError(null);
     setCurrentConversationId(id);
+    setMessages([]);
     if (!id) {
-      setMessages([]);
       setIsGenerating(false);
       return;
     }
     setIsGenerating(true);
     try {
       const history = await chatService.getHistory(id);
+      if (selectionRef.current !== selection) return;
       const mapped: Message[] = history.map((msg) => ({
         id: msg.id.toString(),
         role: msg.role as 'user' | 'assistant',
@@ -77,9 +80,15 @@ export const useChat = () => {
       }));
       try {
         const pending = await chatService.getPendingApproval(id);
-        if (pending && mapped.length > 0) {
-          const lastMsg = mapped[mapped.length - 1];
-          lastMsg.approvalRequired = pending;
+        if (pending) {
+          mapped.push({
+            id: 'approval-' + pending.actionId,
+            role: 'assistant',
+            content: '',
+            mode: 'agent',
+            timestamp: mapped.at(-1)?.timestamp ?? new Date().toISOString(),
+            approvalRequired: pending,
+          });
         }
       } catch (e) {
         console.warn('Failed to load pending approval', e);
@@ -87,7 +96,10 @@ export const useChat = () => {
       if (selectionRef.current === selection) setMessages(mapped);
     } catch (err) {
       console.error('Failed to load history', err);
-      if (selectionRef.current === selection) setError('Failed to load conversation history');
+      if (selectionRef.current === selection) {
+        setCurrentConversationId(null);
+        setError('Failed to load conversation history');
+      }
     } finally {
       if (selectionRef.current === selection) setIsGenerating(false);
     }
@@ -97,17 +109,16 @@ export const useChat = () => {
     try {
       await chatService.deleteConversation(id);
       setConversations((prev) => prev.filter((c) => c.id.toString() !== id));
-      if (currentConversationId === id) {
-        setCurrentConversationId(null);
-        setMessages([]);
+      if (currentIdRef.current === id) {
+        await selectConversation(null);
       }
     } catch (err: any) {
       setError(err.message || 'Failed to delete conversation');
     }
-  }, [currentConversationId]);
+  }, [selectConversation]);
 
   const sendMessage = useCallback(async (content: string, modeOverride?: CraftMode) => {
-    if (!content.trim() || !selectedModel || abortControllerRef.current) return;
+    if (!content.trim() || !selectedModel || isGenerating || abortControllerRef.current) return;
 
     const activeMode = modeOverride ?? selectedMode;
 
@@ -194,7 +205,7 @@ export const useChat = () => {
         abortControllerRef.current = null;
       }
     }
-  }, [messages, selectedModel, selectedMode, currentConversationId, loadConversations]);
+  }, [messages, selectedModel, selectedMode, currentConversationId, loadConversations, isGenerating]);
 
   const stopGeneration = useCallback(() => {
     if (abortControllerRef.current) {
@@ -272,15 +283,18 @@ export const useChat = () => {
           prev.map((msg) => (msg.id === targetMessageId ? markMessageComplete(msg, result) : msg))
         );
       } catch (err: unknown) {
+        if (controller.signal.aborted) return;
+        const pending = !streamStarted && currentConversationId && pendingApproval
+          ? await chatService.getPendingApproval(currentConversationId)
+          : null;
+        if (controller.signal.aborted) return;
         if (targetMessageId) {
           setMessages((prev) =>
             prev.map((msg) =>
               msg.id === targetMessageId
                 ? markMessageInterrupted(
-                    msg,
-                    !streamStarted && pendingApproval
-                      ? { preserveApproval: pendingApproval }
-                      : undefined
+                    { ...msg, approvalRequired: undefined },
+                    pending?.actionId === actionId ? { preserveApproval: pending } : undefined
                   )
                 : msg
             )
@@ -298,7 +312,7 @@ export const useChat = () => {
         }
       }
     },
-    []
+    [currentConversationId]
   );
 
   const clearChat = useCallback(() => {

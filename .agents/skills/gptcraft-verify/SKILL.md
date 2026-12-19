@@ -34,14 +34,14 @@ pwsh -ExecutionPolicy Bypass -File scripts/check-harness.ps1
 ## Individual Stack Checks
 
 ### 1. Backend Verification (`backend/`)
-Ensure the virtual environment exists at `backend/.venv`, then run `pytest` (SQLite offline suite by default; set `GPTCRAFT_TEST_DATABASE_URL` to a dedicated database containing `test` in its name for PostgreSQL coverage):
+Run `uv sync --locked` from `backend/` to prepare `backend/.venv`, then run `pytest` (set `GPTCRAFT_TEST_DATABASE_URL` to a dedicated PostgreSQL database ending in `_test` first):
 
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m pytest -v
+uv run --locked python -m pytest -v
 ```
 
-On POSIX, run `.venv/bin/python -m pytest -q`.
+On POSIX, run `uv run --locked python -m pytest -q`.
 
 ### 2. Frontend Verification (`frontend/`)
 Run unit tests, TypeScript check (`lint`), stream tests (`test`), and Vite production build (`build`) matching `frontend/package.json`:
@@ -65,8 +65,6 @@ npm run test:e2e
 
 ## Troubleshooting Failures
 - **Schema / Contract Mismatch**: Compare `backend/app/schemas/` against `frontend/src/types/index.ts` and `frontend/src/services/`.
-- **Missing Python Dependencies**: Install into `backend/.venv` using the hashed development lock:
-  `cd backend; .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-dev.lock`
-  (or `.venv/bin/python -m pip install --require-hashes -r requirements-dev.lock` on POSIX; see `docs/OPERATIONS.md`).
+- **Missing Python Dependencies**: Run `uv sync --locked` from `backend/`.
 - **Missing Node Modules**: Run `npm ci` inside `frontend/`.
 - **Missing Playwright Browser**: Run `npx playwright install chromium` inside `frontend/`.

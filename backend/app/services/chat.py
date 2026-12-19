@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import re
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Optional
@@ -320,6 +321,7 @@ class ChatService:
         approval_fallback: Optional[dict] = None,
     ):
         text = ""
+        usage_by_step: dict[object, int | None] = {}
         total_usage = None
         settled = False
         emitted_tool_call_ids: set[str] = set()
@@ -350,11 +352,22 @@ class ChatService:
                     async for item in chunks:
                         msg_obj = item[0] if isinstance(item, tuple) else item
 
-                        usage = getattr(msg_obj, "usage_metadata", None) or {}
-                        metadata = getattr(msg_obj, "response_metadata", None) or {}
-                        reported = usage.get("total_tokens") or metadata.get("token_usage", {}).get("total_tokens")
-                        if reported:
-                            total_usage = int(reported)
+                        if isinstance(msg_obj, AIMessage):
+                            # One cumulative report per graph model invocation. A tool
+                            # round trip starts a new step even if the model is unchanged.
+                            meta = item[1] if isinstance(item, tuple) else {}
+                            step = meta.get("langgraph_step", msg_obj.id)
+                            usage = msg_obj.usage_metadata or {}
+                            reported = usage.get("total_tokens")
+                            if reported is None:
+                                reported = (msg_obj.response_metadata.get("token_usage") or {}).get("total_tokens")
+                            usage_by_step.setdefault(step, None)
+                            if reported is not None:
+                                usage_by_step[step] = int(reported)
+                            total_usage = (
+                                None if None in usage_by_step.values()
+                                else sum(n for n in usage_by_step.values() if n is not None)
+                            )
 
                         tool_calls = getattr(msg_obj, "tool_calls", None)
                         if is_agent_mode and tool_calls:
@@ -380,6 +393,18 @@ class ChatService:
                                 out_str = truncate_tool_output(str(msg_obj.content))
                                 last_tool_output = out_str
                                 tc_id = getattr(msg_obj, "tool_call_id", "") or f"act_{step_count}"
+                                tool_call_id = tc_id
+                                exit_match = re.match(r"Exit code: (-?\d+)", out_str) if msg_obj.name == "run_terminal_command" else None
+                                exit_code = int(exit_match[1]) if exit_match else None
+                                if out_str.startswith("Action rejected"):
+                                    outcome = "rejected"
+                                elif (
+                                    exit_code or msg_obj.status == "error"
+                                    or out_str.startswith(("Error:", "Error from MCP server", "Error executing command:"))
+                                ):
+                                    outcome = "failed"
+                                else:
+                                    outcome = "completed"
                                 tc_name = getattr(msg_obj, "name", "") or "workspace_tool"
                                 if (
                                     approval_fallback
@@ -393,6 +418,9 @@ class ChatService:
                                     "_sse_event": "action_result",
                                     "actionId": tc_id,
                                     "tool": tc_name,
+                                    "toolCallId": tool_call_id,
+                                    "status": outcome,
+                                    **({"exitCode": exit_code} if exit_code is not None else {}),
                                     "output": out_str,
                                 }
                             continue
@@ -419,11 +447,13 @@ class ChatService:
                         ChatService._settle,
                         prepared,
                         "succeeded",
-                        total_usage if total_usage is not None else len(getattr(prepared, "user_message", "").split()) or 10,
+                        total_usage,
                         None,
                     )
+                    if result is None:
+                        raise RuntimeError("Reservation already settled or expired")
                     settled = True
-                    charged, remaining = result or (0, 0)
+                    charged, remaining = result
                     yield {"_sse_event": "approval_required", **approval_payload}
                     yield {
                         "_sse_event": "done",
@@ -432,6 +462,7 @@ class ChatService:
                         "totalSteps": max(1, step_count),
                         "conversationId": prepared.conversation_id,
                         "tokensUsed": charged,
+                        "usage_estimated": total_usage is None,
                         "tokensRemaining": remaining,
                         "modelUsed": prepared.model,
                         "modeUsed": mode,

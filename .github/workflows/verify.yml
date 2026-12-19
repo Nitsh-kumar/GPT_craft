@@ -10,12 +10,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   backend:
-    name: Backend (${{ matrix.database }})
+    name: Backend (postgres)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        database: [sqlite, postgres]
     services:
       postgres:
         image: postgres:16
@@ -29,18 +25,18 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v7
         with:
-          python-version: '3.12'
-          cache: pip
-          cache-dependency-path: backend/requirements-dev.lock
-      - run: python -m venv backend/.venv
-      - run: backend/.venv/bin/python -m pip install --require-hashes -r backend/requirements-dev.lock
+          version: '0.13.12'
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - run: uv sync --locked
+        working-directory: backend
       - name: Offline backend tests
         working-directory: backend
         env:
-          GPTCRAFT_TEST_DATABASE_URL: ${{ matrix.database == 'postgres' && 'postgresql://gptcraft:test-only-password@127.0.0.1:5432/gptcraft_test' || '' }}
-        run: .venv/bin/python -m pytest -q
+          GPTCRAFT_TEST_DATABASE_URL: postgresql://gptcraft:test-only-password@127.0.0.1:5432/gptcraft_test
+        run: uv run --locked python -m pytest -q
   frontend:
     name: Frontend
     runs-on: ubuntu-latest
@@ -52,6 +48,8 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+        working-directory: frontend
+      - run: npm run typecheck
         working-directory: frontend
       - run: npm run lint
         working-directory: frontend

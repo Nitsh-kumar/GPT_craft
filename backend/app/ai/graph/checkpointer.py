@@ -1,4 +1,4 @@
-"""SQLAlchemy ORM-backed LangGraph checkpoint saver (SQLite & PostgreSQL)."""
+"""SQLAlchemy ORM-backed LangGraph checkpoint saver (PostgreSQL)."""
 from __future__ import annotations
 
 import asyncio

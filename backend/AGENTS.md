@@ -1,9 +1,6 @@
 # Backend instructions
 
-Use a Python 3.12 virtual environment in `backend/`. Install dev and test tools with hashes:
-`.venv/bin/python -m pip install --require-hashes -r requirements-dev.lock`
-(or `.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-dev.lock` on Windows).
-`requirements.in` is the canonical runtime source; `requirements.lock` (referenced by `requirements.txt`) and `requirements-dev.lock` are committed hashed resolutions. Runtime-only installs use `python -m pip install --require-hashes -r requirements.lock`.
+Run `uv sync --locked` from `backend/` for Python 3.14 with test tools, or `uv sync --locked --no-dev` for production. The backend `pyproject.toml` defines dependencies and `uv.lock` pins versions and hashes. uv manages `backend/.venv`.
 
 ## Architecture & Contracts
 
@@ -26,5 +23,5 @@ Use a Python 3.12 virtual environment in `backend/`. Install dev and test tools 
 ## Testing & Migrations
 
 - Inject offline provider fakes via [`app/ai/llm.py`](app/ai/llm.py); never use live credentials in automated tests.
-- Run `python -m pytest -q` (defaults to a temporary SQLite database; set `GPTCRAFT_TEST_DATABASE_URL` for PostgreSQL concurrency coverage).
-- Schema creation/import is explicit (`python -m app.db.migrate`), never an import/startup side effect. Follow the maintenance-window runbook in [`docs/OPERATIONS.md`](../docs/OPERATIONS.md) before deployment.
+- Run `uv run --locked python -m pytest -q` (set `GPTCRAFT_TEST_DATABASE_URL` to a dedicated PostgreSQL database ending in `_test` first).
+- Schema creation/import is explicit (`uv run --locked --no-dev python -m app.db.migrate`), never an import/startup side effect. Follow the maintenance-window runbook in [`docs/OPERATIONS.md`](../docs/OPERATIONS.md) before deployment.

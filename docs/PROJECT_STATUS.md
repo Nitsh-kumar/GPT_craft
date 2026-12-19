@@ -53,9 +53,9 @@ PostgreSQL is required in development, CI, and production. SQLite files are not 
 ## Release Gates Before `main` Promotion
 
 - Run the maintenance-window migration (`uv run --locked --no-dev python -m app.db.migrate`) and operator smoke checks documented in [OPERATIONS.md](OPERATIONS.md).
-- Confirm hosted GitHub Actions pass and configure branch protection requiring **Backend (postgres)**, **Frontend**, **Browser contracts**, and **Windows hook** (`#25`).
+- Verify the required GitHub Actions checks and [manual Vercel release gates](OPERATIONS.md#vercel) before promotion. The release job also requires the Trivy dependency scan.
 - Validate Antigravity (AGY) CLI harness and `SessionStart` hook behavior (`scripts/check-harness.ps1`, `scripts/test-session-hook.ps1`, `#24`).
-- Keep optional PaaS auto-deployments held on `staging` (`"git": { "deploymentEnabled": false }` in `vercel.json` and `frontend/vercel.json`, and `main`-only triggers for Cloudflare Workers `gpt-craft-backend`).
+- Keep Vercel automatic Git deployments disabled and disconnect unused provider build triggers for Vercel-only hosting.
 
 ---
 

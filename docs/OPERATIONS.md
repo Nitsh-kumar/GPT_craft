@@ -171,7 +171,9 @@ On Linux CI, pass `--with-deps chromium`. The Playwright suite starts its own Vi
 - **Browser contracts**
 - **Windows hook**
 
-Require these exact check names in repository branch protection after a successful PR run.
+Require these exact GitHub Actions checks on both `main` and `staging`. Require an up-to-date PR and resolved conversations, block force pushes and deletions, and allow solo development without a second reviewer. Verify runs on PRs, pushes to either branch and manual dispatch. Weekly Dependabot updates for action pins target staging once the configuration reaches main.
+
+**Trivy dependency scan** checks both lockfiles including development dependencies for fixable high and critical vulnerabilities. Update the Trivy release and Linux archive digest together. Add the check to branch rules only after its first successful hosted run. It also gates Vercel deployment.
 
 ## Branching, staging, and promotion
 
@@ -190,6 +192,13 @@ Self-hosted ASGI + PostgreSQL + static SPA is the primary deployment target. The
 
 ### Vercel
 
+Use Hobby only for personal, non-commercial projects within its [free limits](https://vercel.com/docs/plans/hobby). Leave both Git auto-deployments off. Choose the repository root and **Other** preset for the full-stack project. Set production application secrets in Vercel as above. Use same-origin API requests. Confirm the project, database, backup and recovery plan before approving any deployment.
+
+1. In GitHub Settings → Environments, restrict `vercel-production` to the `main` branch and require operator approval. For a solo repository, allow the operator to approve their own runs. Set environment secrets `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID` and `VERCEL_TOKEN` for that project. For protected deployment URLs set `VERCEL_AUTOMATION_BYPASS_SECRET` from [Vercel's automation settings](https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/protection-bypass-automation). Keep app credentials out of Actions.
+2. Follow the maintenance window above. Migrate with the exact candidate code and keep traffic stopped. After promotion to main, run **Actions → Verify → Run workflow** on main and select **Deploy main to Vercel**. Ordinary pushes, PRs and unchecked dispatches only verify. Approve the environment after confirming the SHA, migration and backup. The workflow never runs production migrations.
+3. The CLI stages a production build without assigning domains. [Smoke checks](../scripts/smoke-vercel.mjs) require the SPA, healthy JSON, a nonempty model catalog and an anonymous chat rejection. Redirects and HTML returned for API routes fail verification. Promotion requires the same main SHA. If staging fails, inspect the run and Vercel deployment before retrying.
+4. Check the production domain and complete the operator checks above before restoring traffic. On failure keep traffic stopped, follow the database reconciliation procedure, then restore the compatible previous deployment through Vercel Instant Rollback. Recheck the domain before reopening. A domain rollback cannot undo a database migration.
+
 - **Root full-stack config** uses [`vercel.json`](../vercel.json) with the **Other** framework preset. It builds `frontend/` into `public/` and routes API calls to [`api/index.py`](../api/index.py). For this adapter only, prepare a clean deployment checkout before uploading it so the [Vercel Python builder](https://vercel.com/docs/functions/runtimes/python) can read the backend metadata at the deployment root. Run this from the checkout root and leave the generated copies uncommitted.
 
   ```powershell
@@ -200,7 +209,7 @@ Self-hosted ASGI + PostgreSQL + static SPA is the primary deployment target. The
 
 ### Cloudflare Workers
 
-- **`gpt-craft-backend`**: Optional Cloudflare Workers backend adapter. Manage build triggers in the Cloudflare dashboard so only approved `main` promotions deploy.
+- **`gpt-craft-backend`**: For Vercel-only hosting disconnect this Worker's Git build in Cloudflare → Workers & Pages → Settings → Builds. Check for existing traffic and data before retiring any Cloudflare or Railway project.
 
 ## Agent runtime defaults
 

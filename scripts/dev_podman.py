@@ -3,7 +3,8 @@
   python scripts/dev_podman.py up       build and start everything, then print the addresses
   python scripts/dev_podman.py status   show what is running
   python scripts/dev_podman.py open     open the web app signed in to a throwaway account
-  python scripts/dev_podman.py down     remove the containers and their data
+  python scripts/dev_podman.py down     remove the containers, their data and the images built here
+                                        (--keep-images makes the next start faster)
 
 Use a model server on this computer (LM Studio, Ollama, llama-server, oMLX):
   python scripts/dev_podman.py up --llm-url http://127.0.0.1:1234/v1 --llm-model <name>
@@ -68,8 +69,32 @@ class Podman:
                                     "--format", "json").stdout or "[]")
         return [item["name"] for item in found if (item.get("labels") or {}).get(LABEL) == self.name]
 
+    def images(self):
+        """The images built for this set. Downloaded base images never carry our label."""
+        found = json.loads(self.run("images", "--filter", f"label={LABEL}={self.name}",
+                                    "--format", "json").stdout or "[]")
+        return [item for item in found if (item.get("Labels") or {}).get(LABEL) == self.name]
+
+    def remove_images(self):
+        """Remove our images. Returns (number removed, messages about those that are still needed)."""
+        removed, messages, seen = 0, [], set()
+        for item in self.images():
+            if item["Id"] in seen:
+                continue
+            seen.add(item["Id"])
+            names = item.get("Names") or []
+            own = [name for name in names if name.startswith(f"localhost/{self.name}-")]
+            # Somebody may have given the image a second name. Then only our name goes.
+            for target in own if len(own) < len(names) else [item["Id"]]:
+                result = self.run("rmi", target, check=False)
+                if result.returncode:
+                    messages.append(f"Kept image {target[:80]}: {(result.stderr or '').strip()}")
+                else:
+                    removed += 1
+        return removed, messages
+
     def remove(self):
-        """Remove this set, by id, together with its data."""
+        """Remove the containers of this set, by id, together with their data."""
         ids = [item["Id"] for item in self.containers()]
         if ids:
             self.run("rm", "-f", "-v", *ids)
@@ -136,7 +161,7 @@ def up(podman, args):
 
     print("Building. The first time takes a few minutes.", flush=True)
     images = {part: f"localhost/{name}-{part}" for part in ("api", "web")}
-    common = ("build", "-q", "--ignorefile", str(FILES / "ignore"))
+    common = ("build", "-q", "--ignorefile", str(FILES / "ignore"), "--label", f"{LABEL}={name}")
     podman.run(*common, "-f", str(FILES / "Api.Containerfile"), "--target", "local-model" if model else "api",
                "--build-context", f"scripts={FILES}", "-t", images["api"], str(ROOT / "backend"))
     podman.run(*common, "-f", str(FILES / "Web.Containerfile"), "-t", images["web"], str(ROOT / "frontend"))
@@ -217,9 +242,12 @@ def open_app(podman, args):
         print(link)
 
 
-def down(podman, _):
+def down(podman, args):
     count = podman.remove()
     print(f"Removed {count} containers and their data." if count else f"{podman.name} is not running.")
+    if not args.keep_images:
+        removed, messages = podman.remove_images()
+        print("\n".join([f"Removed {removed} image{'' if removed == 1 else 's'} built here.", *messages]))
 
 
 def main():
@@ -234,7 +262,8 @@ def main():
     commands.add_parser("status", help="show what is running")
     commands.add_parser("open", help="open the web app signed in").add_argument(
         "--print", action="store_true", help="only print the link")
-    commands.add_parser("down", help="remove the containers and their data")
+    commands.add_parser("down", help="remove the containers, their data and the images built here").add_argument(
+        "--keep-images", action="store_true", help="keep the images, so that the next start is faster")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{2,40}", args.name):
         parser.error("--name may contain lowercase letters, digits and hyphens")

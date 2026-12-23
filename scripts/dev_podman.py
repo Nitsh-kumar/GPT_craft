@@ -34,6 +34,9 @@ HOST = "host.containers.internal"
 DEFAULT_NAME = "gptcraft-local-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:6]
 # Never send requests for our own containers through a proxy.
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# The web app does not start without these. Both are invented, and .invalid never leads anywhere.
+WEB_SETTINGS = {"VITE_SUPABASE_URL": "https://supabase.invalid",
+                "VITE_SUPABASE_ANON_KEY": "development-only-not-a-real-key"}
 
 
 class Problem(Exception):
@@ -130,6 +133,57 @@ def answers(url):
         return False
 
 
+def fetch(url):
+    """Return (content type, text)."""
+    with OPENER.open(url, timeout=30) as response:
+        return response.headers.get_content_type(), response.read().decode("utf-8", "replace")
+
+
+def is_address(value):
+    try:
+        parts = urlsplit(value)
+        return parts.scheme in ("http", "https") and re.fullmatch(r"[\w.-]+", parts.hostname or "") is not None
+    except ValueError:
+        return False
+
+
+def page_problems(url, get=fetch):
+    """What can be known without a browser: our source files load, and the settings they use are present.
+
+    The development server sends each source file separately, with the settings at the top.
+    """
+    problems, used, settings = [], set(), {}
+    try:
+        waiting = re.findall(r'<script[^>]*\ssrc="(/src/[^"]+)"', get(url + "/")[1])
+    except (OSError, ValueError) as error:
+        return [f"the page does not load ({error})"]
+    if not waiting:
+        return ["the page does not load the app"]
+    seen = set(waiting)
+    while waiting:
+        path = waiting.pop()
+        try:
+            kind, text = get(url + path)
+        except (OSError, ValueError) as error:
+            problems.append(f"{path} does not load ({error})")
+            continue
+        if "javascript" not in kind:
+            problems.append(f"{path} does not exist")
+            continue
+        used.update(re.findall(r"import\.meta\.env\.(VITE_\w+)", text))
+        if served := re.search(r"import\.meta\.env = (?=\{)", text):
+            settings.update(json.JSONDecoder().raw_decode(text, served.end())[0])
+        new = set(re.findall(r'(?:\bfrom|\bimport)\s*\(?\s*"(/src/[^"]+)"', text)) - seen
+        seen |= new
+        waiting += sorted(new)
+    for name in sorted(used):
+        if not settings.get(name):
+            problems.append(f"the setting {name} is missing")
+        elif name.endswith("_URL") and not is_address(settings[name]):
+            problems.append(f"the setting {name} is not a valid address")
+    return problems
+
+
 def wait_for(podman, what, ready, seconds, container):
     deadline = time.monotonic() + seconds
     while not ready():
@@ -190,17 +244,21 @@ def up(podman, args):
               {"DATABASE_URL": f"postgresql://gptcraft:{password}@db:5432/gptcraft",
                "SECRET_KEY": secrets.token_hex(32), "FRONTEND_URL": web_url, **model},
               "--memory", "1g", "--publish", f"127.0.0.1:{api_port}:8000", "--label", f"{LABEL}.url={api_url}")
-        start("web", images["web"], {"VITE_API_BASE_URL": api_url, "DISABLE_HMR": "true"},
+        start("web", images["web"], {"VITE_API_BASE_URL": api_url, "DISABLE_HMR": "true", **WEB_SETTINGS},
               "--memory", "1g", "--publish", f"127.0.0.1:{web_port}:3000", "--label", f"{LABEL}.url={web_url}")
         wait_for(podman, "The backend", lambda: answers(f"{api_url}/health"), 120, parts["api"])
         wait_for(podman, "The web app", lambda: answers(web_url), 120, parts["web"])
+        if problems := page_problems(web_url):
+            raise Problem("The web app answers but cannot work: " + "; ".join(problems))
     except BaseException:
         podman.remove()
         raise
     print(f"Web app: {web_url}\nBackend: {api_url}/health")
     if not model:
         print("No model is connected, so chat will report that. Add --llm-url to use one on this computer.")
+    print("Checked: all parts answer, and the page's files and settings load. Not checked: the page in a browser.")
     print("Next: `open` signs you in with a throwaway account, `down` removes everything.")
+    print("The sign-in and sign-up forms need Supabase, which is not part of this. Use `open` instead.")
 
 
 def urls(podman):
@@ -220,8 +278,12 @@ def status(podman, _):
     for part, (state, url) in sorted(found.items()):
         if state == "running" and url and not answers(f"{url}/health" if part == "api" else url):
             state = "running, but not answering"
+        elif state == "running" and part == "web" and (problems := page_problems(url)):
+            state = f"running, but cannot work: {'; '.join(problems)}"
         healthy &= state == "running"
         print(f"{part:4} {state:10} {url}".rstrip())
+    if healthy:
+        print("The page's files and settings load. It was not opened in a browser.")
     return 0 if healthy else 1
 
 

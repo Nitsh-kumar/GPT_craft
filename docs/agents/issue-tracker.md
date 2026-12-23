@@ -1,6 +1,6 @@
 # Issue tracker: GitHub
 
-Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all operations within Antigravity (AGY) CLI workflows and `mattpocock-skills` (`research`, `prototype`, `grilling`, `domain-modeling`, `codebase-design`, `diagnosing-bugs`, `tdd`, `code-review`, `pr`, `wizard`, `writing-for-agents`).
+Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all operations.
 
 ## Conventions
 
@@ -22,8 +22,8 @@ File issues only into the user's own repo. Never file into `mattpocock/skills` (
 
 Create a work package from [`work-package.md`](../../.github/ISSUE_TEMPLATE/work-package.md): one agent, one branch, one pull request.
 
-- **Check everything**: `python scripts/verify.py` on Mac, Windows and Linux. `--only backend,docs` runs some parts, `--json FILE` saves the result. A part that could not run is reported as "not run", never as passed.
-- **Check the owned paths**: `python scripts/check_ownership.py --issue <number> --base origin/staging`.
+- **Check everything**: run the [check command](../../AGENTS.md#check-command). Add `--json FILE` to save the result for the report.
+- **Check the owned paths**: `uv run --no-project --python 3.14 scripts/check_ownership.py --issue <number> --base origin/staging`.
 - **Start coordinators from a `staging` checkout**: `.claude/settings.json` makes new agent worktrees start from the current commit instead of `main`.
 
 ## Pull requests as a triage surface

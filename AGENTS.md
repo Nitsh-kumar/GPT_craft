@@ -1,31 +1,40 @@
 # GPTCraft agent instructions
 
-GPTCraft is transitioning into an **operator-hosted multi-tenant Personal Agent SaaS** (isolated per-user execution, live action visibility, HITL approval before sensitive actions, persistent cross-session memory, integrations, and encrypted credential vault on freemium + paid tiers). Keep the FastAPI/LangGraph/SQLAlchemy backend and React/TypeScript/Vite frontend in this monorepo.
+GPTCraft is becoming a personal assistant that people install on a Mac or Windows PC. It uses models on their own computer, and the cloud only when they choose it. Today this repository holds the web version: a FastAPI/LangGraph/SQLAlchemy backend and a React/TypeScript/Vite frontend. The desktop app reuses both and is not built yet.
 
-## Domain & Architecture Boundaries
+Read [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) first: it separates what works from what is planned. The direction is decided in ADRs [0005](docs/adr/0005-installed-app-instead-of-hosted-service.md) to [0009](docs/adr/0009-one-permission-broker.md).
 
-- **SaaS Core**: Plans are `free`, `super`, `hyper` with durable quota accounting and authentication; public Plan mutation remains disabled pending verified billing.
-- **v1 Compatibility Identifiers**: Legacy conversational `CraftMode` (`standard`, `architect`, `code`, `brainstorm`, `agent`) and `/chat` routes are v1 compatibility identifiers, not the target Personal Agent domain identity.
-- **Deployment Model**: Primary deployment is **cloud-agnostic self-hosted** (FastAPI/Uvicorn ASGI + PostgreSQL with RLS + built Vite SPA). Vercel ([`vercel.json`](vercel.json), [`frontend/vercel.json`](frontend/vercel.json), [`api/index.py`](api/index.py)) and Cloudflare (`gpt-craft-backend`) configurations are optional PaaS adapters.
-- **Multi-Tenant Safety Rules**:
-  1. **Tenant isolation**: Enforce strict `user_id` ownership checks and PostgreSQL Row-Level Security (RLS) across all user data, memories, approvals, checkpoints, and integrations—never leak cross-tenant data or train models on tenant data.
-  2. **Sandbox gating**: Host workspace tools ([`backend/app/ai/tools/workspace.py`](backend/app/ai/tools/workspace.py)) and host `stdio` MCP servers ([`backend/app/ai/mcp/manager.py`](backend/app/ai/mcp/manager.py)) are **dev / single-operator gated only** until per-user isolated sandboxes exist.
+## Check command
 
-## Engineering Rules & Pointers
+```text
+uv run --no-project --python 3.14 scripts/verify.py
+```
 
-- Read [`backend/AGENTS.md`](backend/AGENTS.md) or [`frontend/AGENTS.md`](frontend/AGENTS.md) before changing that stack. Run backend commands from `backend/`; frontend commands from `frontend/`.
-- Keep provider keys and signing secrets on the backend. Commit `.env.example` templates only, never credentials or local databases.
-- Use [`docs/OPERATIONS.md`](docs/OPERATIONS.md) as the single source of truth for runtime setup, hashed dependency installs, migrations, accounting policy, verification checks, deployment control, and HTTP/SSE contracts (backed by [`backend/app/schemas/auth.py`](backend/app/schemas/auth.py), [`backend/app/schemas/chat.py`](backend/app/schemas/chat.py), [`backend/app/schemas/memory.py`](backend/app/schemas/memory.py), and [`frontend/src/types/index.ts`](frontend/src/types/index.ts)).
-- Use the documented provider factory ([`backend/app/ai/llm.py`](backend/app/ai/llm.py)) for offline test fakes; production errors must remain errors.
-- Standardize on **Antigravity (AGY) CLI** (`.agents/`, `pwsh`-friendly while remaining compatible with Windows CI) and **`mattpocock-skills`** (`code-review`, `codebase-design`, `diagnosing-bugs`, `domain-modeling`, `grilling`, `pr`, `prototype`, `research`, `tdd`, `wizard`, `writing-for-agents`) alongside repo skills in `.agents/skills/`.
-- `SessionStart` ([`.agents/hooks.json`](.agents/hooks.json), [`.agents/scripts/session_start.ps1`](.agents/scripts/session_start.ps1)) runs fast and fails safe offline. Mem0 ([`.agents/scripts/mem0_helper.ps1`](.agents/scripts/mem0_helper.ps1)) is strictly manual developer harness memory—never application runtime memory ([`backend/app/services/memory.py`](backend/app/services/memory.py)) and never architecture ground truth. Committed ADRs in `docs/adr/` remain the source of architectural decisions.
-- Before finishing, run [`scripts/verify.ps1`](scripts/verify.ps1) on Windows, or backend pytest plus frontend lint, unit/stream tests, and build commands on POSIX (see [`docs/OPERATIONS.md`](docs/OPERATIONS.md)). Record skipped integration checks explicitly.
-- Before deploying, follow the maintenance-window migration in [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
+Run it from the repository root before finishing. It is the same on Mac, Windows and Linux. `--only backend,docs` runs some parts, `--help` lists them. A part reported as "not run" has not passed: say so in your report.
 
-Read [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) for shipped versus planned work; [`CODING_STANDARDS.md`](CODING_STANDARDS.md) for code-review conventions; [`DESIGN.md`](DESIGN.md) for the visual system; [`GLOSSARY.md`](GLOSSARY.md) and `docs/adr/` for domain vocabulary and decisions; [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md) and [`docs/agents/triage-labels.md`](docs/agents/triage-labels.md) for GitHub issue and triage conventions.
+## Rules for every change
 
-## Work Rules
-- Work on one feature at a time
-- Only start the next feature after the current one passes end-to-end verification
-- Don't "also refactor" feature B while implementing feature A
-- **Harness Sync**: Any PR changing routes, schemas, SSE payloads, tools, migrations, dependencies, or scripts must update the matching pointer doc (`docs/PROJECT_STATUS.md`, `docs/OPERATIONS.md`, or ADR status) in the same PR.
+- Read [`backend/AGENTS.md`](backend/AGENTS.md) or [`frontend/AGENTS.md`](frontend/AGENTS.md) before changing that stack. Run backend commands from `backend/` and frontend commands from `frontend/`.
+- **Users install nothing.** A new dependency needs a ready-made build for Apple silicon Macs and Windows. Setup for the user never gets longer.
+- **Secrets:** Provider keys and signing secrets never reach the interface, logs, error messages or Git. Commit `.env.example` templates only, never credentials or local databases.
+- **Actions on the computer:** Built-in file and command tools and local `stdio` MCP servers stay off unless `GPTCRAFT_SINGLE_OPERATOR=true`. Actions that need approval run only after the user approves exactly that action.
+- **Public repository:** Describe behaviour, not attacks. Leave out personal data and local paths.
+- Provider errors stay errors, without substitute replies. Tests use the fakes described in [`backend/AGENTS.md`](backend/AGENTS.md).
+- Work on one feature at a time and finish it, including its checks, before the next. Leave unrelated refactoring out.
+- When you change routes, schemas, events, tools, migrations, dependencies or scripts, update `docs/PROJECT_STATUS.md`, [`docs/OPERATIONS.md`](docs/OPERATIONS.md) or the ADR status in the same pull request.
+
+## Hosted version only
+
+The hosted version stays working and secure, and gets no new features. These rules do not apply to the desktop app:
+
+- Every read and write checks that the data belongs to the signed-in user.
+- Plans are `free`, `super` and `hyper`. Public plan changes stay disabled.
+- Built-in host tools and local `stdio` MCP servers are never enabled on a shared server.
+- Before deploying, follow the maintenance window in [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
+
+## Where to look
+
+- [`docs/OPERATIONS.md`](docs/OPERATIONS.md): setup, HTTP and event contracts, migration, hosted deployment.
+- [`CODING_STANDARDS.md`](CODING_STANDARDS.md): review rules. [`DESIGN.md`](DESIGN.md): visual system. [`GLOSSARY.md`](GLOSSARY.md): terms. `docs/adr/`: decisions, which win over other documents.
+- [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md) and [`docs/agents/triage-labels.md`](docs/agents/triage-labels.md): issues, work packages and labels.
+- `.agents/` holds the Antigravity setup and `.claude/` the Claude Code setup. Mem0 ([`.agents/scripts/mem0_helper.ps1`](.agents/scripts/mem0_helper.ps1)) is a manual developer memory. The app never uses it, and it is no source for decisions.

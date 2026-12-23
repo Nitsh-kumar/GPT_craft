@@ -11,9 +11,19 @@ description: >-
 
 Refer to `docs/OPERATIONS.md` as the canonical reference for runtime versions (uv with Python 3.14, Node 24), dependency management, database migrations, accounting rules, API/SSE contracts, and verification commands.
 
+## Quickest start: everything in podman
+
+Needs podman and Python, but no `.env` files. Tried on a Mac so far:
+
+```sh
+python scripts/dev_podman.py up      # add --llm-url http://127.0.0.1:1234/v1 for a model on this computer
+python scripts/dev_podman.py open    # opens the app signed in; the sign-in forms need Supabase
+python scripts/dev_podman.py down
+```
+
 ## 1. Environment Bootstrap
 
-If `.env` files or dependencies are not yet initialized:
+To run the servers directly, and if `.env` files or dependencies are not yet initialized:
 
 ```powershell
 # Backend setup (Windows PowerShell / pwsh)
@@ -45,10 +55,7 @@ Always run explicit schema migration before starting the backend (application im
   cd frontend
   npm run dev
   ```
-- Or launch both on Windows via helper script (after initial migration):
-  ```powershell
-  pwsh -ExecutionPolicy Bypass -File scripts/dev.ps1
-  ```
+- Or launch both on Windows with `scripts/dev.ps1` (after the first migration).
 
 ## 3. Adding a Full-Stack Feature or AI Tool
 
@@ -66,7 +73,4 @@ Always run explicit schema migration before starting the backend (application im
    - Update API clients in `frontend/src/services/chatService.ts`, `authService.ts`, or `memoryService.ts`.
    - Route streaming responses through `frontend/src/utils/sseParser.ts` (`parseSseBuffer`) to handle both typed Agent Studio envelopes and conversational frames.
    - Update hooks (`frontend/src/hooks/useChat.ts`, `useQuota.ts`) and UI components (`frontend/src/components/`).
-5. **Verify**:
-   - Run frontend unit tests (`npm run test:unit`), stream contract tests (`npm test`), TypeScript type checks (`npm run lint`), and production build (`npm run build`) inside `frontend/`.
-   - Set `GPTCRAFT_TEST_DATABASE_URL` to a dedicated PostgreSQL database ending in `_test`. Run backend offline tests (`uv run --locked python -m pytest -q`) inside `backend/`.
-   - Run full-stack verification on Windows: `pwsh -ExecutionPolicy Bypass -File scripts/verify.ps1`.
+5. **Verify**: run `python scripts/verify.py` from the repository root. Tests use a temporary SQLite file, and PostgreSQL too when podman works. See the `gptcraft-verify` skill.

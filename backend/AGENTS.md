@@ -23,5 +23,5 @@ Run `uv sync --locked` from `backend/` for Python 3.14 with test tools, or `uv s
 ## Testing & Migrations
 
 - Inject offline provider fakes via [`app/ai/llm.py`](app/ai/llm.py); never use live credentials in automated tests.
-- Run `uv run --locked python -m pytest -q` (set `GPTCRAFT_TEST_DATABASE_URL` to a dedicated PostgreSQL database ending in `_test` first).
+- Run `uv run --locked python -m pytest -q` (a temporary SQLite file by default; set `GPTCRAFT_TEST_DATABASE_URL` to a dedicated PostgreSQL database ending in `_test` to run on PostgreSQL). Changes to `app/db/`, checkpoints or accounting must pass on both.
 - Schema creation/import is explicit (`uv run --locked --no-dev python -m app.db.migrate`), never an import/startup side effect. Follow the maintenance-window runbook in [`docs/OPERATIONS.md`](../docs/OPERATIONS.md) before deployment.

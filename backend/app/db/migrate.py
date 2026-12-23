@@ -63,10 +63,11 @@ def migrate(bind=engine):
         with bind.begin() as conn:
             conn.execute(text("ALTER TABLE agent_approvals ADD COLUMN model_used VARCHAR"))
     with SessionLocal(bind=bind) as db:
-        # These tables are internal to the privileged backend, never browser
-        # Data API resources. Owners bypass RLS; public roles get no policies.
-        for stmt in rls_enable_statements(bind.dialect):
-            db.execute(DDL(stmt))
+        if bind.dialect.name == "postgresql":  # SQLite has no roles or row security.
+            # These tables are internal to the privileged backend, never browser
+            # Data API resources. Owners bypass RLS; public roles get no policies.
+            for stmt in rls_enable_statements(bind.dialect):
+                db.execute(DDL(stmt))
         # Include users without legacy daily rows: deleted/absent quota rows must
         # not erase request usage still evidenced by conversation history.
         today = utc_now().date()

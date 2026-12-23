@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import case, select, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from app.ai.llm import PLAN_QUOTAS
 from app.core.config import get_settings
@@ -24,7 +24,8 @@ def utc_now():
 
 
 def insert_once(db, model, values, keys):
-    db.execute(insert(model).values(**values).on_conflict_do_nothing(index_elements=keys))
+    dialect = postgresql if db.get_bind().dialect.name == "postgresql" else sqlite
+    db.execute(dialect.insert(model).values(**values).on_conflict_do_nothing(index_elements=keys))
 
 
 class TokenUsageCRUD:

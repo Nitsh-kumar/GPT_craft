@@ -1,5 +1,8 @@
-"""Run offline provider tests in a fresh schema on a dedicated PostgreSQL database."""
+"""Run offline provider tests in a fresh PostgreSQL schema or temporary SQLite file."""
+import atexit
 import os
+import tempfile
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -9,7 +12,12 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 from tests.database import isolated_database_url
 
 _schema = f"gptcraft_{uuid4().hex}"
-test_url = isolated_database_url(os.environ.get("GPTCRAFT_TEST_DATABASE_URL", ""), _schema)
+_configured_url = os.environ.get("GPTCRAFT_TEST_DATABASE_URL")
+if _configured_url is None:
+    _tmp = tempfile.TemporaryDirectory(prefix="gptcraft-tests-", ignore_cleanup_errors=True)
+    atexit.register(_tmp.cleanup)
+    _configured_url = f"sqlite:///{Path(_tmp.name).as_posix()}/suite_test.db"
+test_url = isolated_database_url(_configured_url, _schema)
 os.environ.update(DATABASE_URL=test_url, SECRET_KEY="offline-test-secret", GROQ_API_KEY="",
                   SUPABASE_URL="", SUPABASE_JWT_SECRET="", SUPABASE_ANON_KEY="",
                   GOOGLE_CLIENT_ID="", GOOGLE_CLIENT_SECRET="", LANGSMITH_TRACING="false",
@@ -25,6 +33,12 @@ from fastapi.testclient import TestClient
 
 @pytest.fixture(scope="session")
 def isolated_schema():
+    if engine.dialect.name == "sqlite":
+        yield
+        engine.dispose()
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{engine.url.database}{suffix}").unlink(missing_ok=True)
+        return
     # Create the schema before the application engine discovers its default schema.
     admin = create_engine(engine.url)
     try:

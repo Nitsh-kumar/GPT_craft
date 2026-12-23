@@ -10,7 +10,8 @@ is never shown as passed.
 
 PostgreSQL runs when GPTCRAFT_TEST_DATABASE_URL is set or podman works. It is
 optional unless --require-postgres is given. Ownership needs --issue, --body-file
-or --owned-file, and is optional unless it is asked for by name.
+or --owned-file, and is optional unless it is asked for by name. The tests of the
+model tests (evals) run when that folder exists.
 """
 import argparse
 import json
@@ -34,13 +35,15 @@ from _repo import NOT_RUN as EXIT_NOT_RUN
 from _repo import PASSED as EXIT_PASSED
 from _repo import ROOT, find_podman, git, use_utf8_output
 
-PARTS = ("backend", "frontend", "e2e", "docs", "deps", "ownership", "secrets", "scripts")
+PARTS = ("backend", "frontend", "e2e", "docs", "deps", "ownership", "secrets", "scripts", "evals")
 PASSED, FAILED, NOT_RUN = "passed", "failed", "not run"
 TEST_URL = "GPTCRAFT_TEST_DATABASE_URL"
-BACKEND, FRONTEND = ROOT / "backend", ROOT / "frontend"
+BACKEND, FRONTEND, EVALS = ROOT / "backend", ROOT / "frontend", ROOT / "evals" / "tests"
 # playwright.config.ts always uses this port.
 E2E_PORT = 3000
 EXIT_INTERRUPTED = 130
+# Checks that wait until the backend's packages are installed.
+NEED_BACKEND = ("backend", "evals")
 
 # Set once the user asks to stop. RUNNING holds the commands that may be stopped at any time.
 STOPPING = threading.Event()
@@ -217,11 +220,23 @@ def need_node_modules():
         raise CannotRun("run `npm ci` in frontend/ first")
 
 
-def backend_tests(url):
+def backend_python(url, *tests, cwd=BACKEND):
+    """Run pytest with the backend's own Python and packages."""
     env = {key: value for key, value in os.environ.items() if key not in (TEST_URL, "VIRTUAL_ENV")}
     if url:
         env[TEST_URL] = url
-    return run(["uv", "run", "--no-sync", "python", "-m", "pytest", "-q", "-p", "no:cacheprovider"], BACKEND, env)
+    return run(["uv", "run", "--project", str(BACKEND), "--no-sync", "python", "-m", "pytest", "-q",
+                "-p", "no:cacheprovider", *tests], cwd, env)
+
+
+def backend_tests(url):
+    return backend_python(url)
+
+
+def evals_tests():
+    if not EVALS.is_dir():
+        raise CannotRun("there is no evals/tests folder")
+    return backend_python(None, str(EVALS), cwd=ROOT)
 
 
 def backend_postgres():
@@ -289,6 +304,8 @@ def plan(parts, args, asked):
     if "scripts" in parts:
         checks.append(("scripts", True, lambda: run(
             [sys.executable, "-m", "unittest", "discover", "-s", "scripts/tests"])))
+    if "evals" in parts and (EVALS.is_dir() or "evals" in args.parts):
+        checks.append(("evals", True, evals_tests))
     return checks
 
 
@@ -302,7 +319,7 @@ def execute(name, required, function, prepared):
     """Run one check and turn every outcome into a result."""
     started, output, reason = time.monotonic(), "", ""
     try:
-        if prepared and name.startswith("backend"):
+        if prepared and name.startswith(NEED_BACKEND):
             prepared.result()
         code, output = function()
         status = PASSED if code == 0 else FAILED
@@ -395,7 +412,7 @@ def main(argv=None):
     checks = plan(args.parts or PARTS, args, "ownership" in args.parts)
     print(f"Running {len(checks)} checks", flush=True)
     with ThreadPoolExecutor(max_workers=len(checks) + 1) as pool:
-        prepared = pool.submit(prepare_backend) if any(name.startswith("backend") for name, *_ in checks) else None
+        prepared = pool.submit(prepare_backend) if any(name.startswith(NEED_BACKEND) for name, *_ in checks) else None
         waiting = [pool.submit(execute, *check, prepared) for check in checks]
         interrupted = collect(waiting)
         results = [future.result() for future in waiting]

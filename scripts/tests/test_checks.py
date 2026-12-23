@@ -237,6 +237,18 @@ class Verify(unittest.TestCase):
         self.assertEqual(("passed", 0), self.run_checks(good, absent, required=False))
         self.assertEqual(("incomplete", 2), self.run_checks(absent, required=False))
 
+    def test_evals_run_when_their_folder_exists(self):
+        def names(arguments):
+            args = verify.parse(arguments)
+            return [name for name, *_ in verify.plan(args.parts or verify.PARTS, args, False)]
+
+        with mock.patch.object(verify, "EVALS", SCRIPTS / "no-such-folder"):
+            self.assertNotIn("evals", names([]))
+            self.assertEqual(["evals"], names(["--only", "evals"]))
+            self.assertEqual(("incomplete", 2), self.run_checks(verify.evals_tests))
+        with mock.patch.object(verify, "EVALS", SCRIPTS):
+            self.assertIn("evals", names([]))
+
     def test_unavailable_check_is_not_run(self):
         with mock.patch("builtins.print"):
             result = verify.execute("x", True, lambda: verify.run(["no-such-program-here"]), None)

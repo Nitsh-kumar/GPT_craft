@@ -9,12 +9,13 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  HelpCircle,
   Loader2,
   CornerDownRight,
 } from 'lucide-react';
 import type { AgentActionTelemetry } from '../../types';
 import { cn } from '../../utils/cn';
-import { joinApprovedResults } from './actionList';
+import { joinApprovedResults, openActionState, type OpenActionState } from './actionList';
 import {
   formatLatency,
   getToolTierMeta,
@@ -25,16 +26,27 @@ export interface TelemetryDrawerProps {
   thoughts?: string[];
   actions?: AgentActionTelemetry[];
   isStreaming?: boolean;
+  awaitingApproval?: boolean;
   defaultExpanded?: boolean;
   className?: string;
 }
 
 const NO_ACTIONS: AgentActionTelemetry[] = [];
 
+const OPEN_STATE: Record<OpenActionState, { label: string; className: string }> = {
+  running: { label: 'Running', className: 'border-accent/30 bg-accent/10 text-accent' },
+  waiting: { label: 'Waiting for approval', className: 'border-warn/30 bg-warn/15 text-warn' },
+  unknown: { label: 'Result unknown', className: 'border-warn/30 bg-warn/15 text-warn' },
+};
+
+// The dot moves, not the text: fading text would become hard to read.
+const LiveDot = () => <span aria-hidden className="mr-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-current align-middle" />;
+
 export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
   thoughts = [],
   actions: reportedActions = NO_ACTIONS,
   isStreaming = false,
+  awaitingApproval = false,
   defaultExpanded = false,
   className,
 }) => {
@@ -49,9 +61,15 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
     return null;
   }
 
-  const isRunning =
-    isStreaming ||
-    actions.some((a) => a.output === undefined && a.status !== 'aborted');
+  const openStates = actions.map((a) => openActionState(a, { live: isStreaming, awaitingApproval }));
+  const overall: OpenActionState | null = awaitingApproval
+    ? 'waiting'
+    : isStreaming
+      ? 'running'
+      : openStates.includes('unknown')
+        ? 'unknown'
+        : null;
+  const isRunning = overall === 'running';
 
   const hasFailures = actions.some(
     (a) => detectActionStatus(a).isError && a.status !== 'aborted'
@@ -65,7 +83,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
     navigator.clipboard.writeText(text);
     setCopiedActionId(id);
     setTimeout(() => {
-      setCopiedActionId(null);
+      setCopiedActionId((current) => (current === id ? null : current));
     }, 2000);
   };
 
@@ -91,6 +109,8 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
           <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-raised border border-line">
             {isRunning ? (
               <Loader2 size={12} className="animate-spin text-accent" />
+            ) : overall ? (
+              <HelpCircle size={12} className="text-warn" />
             ) : hasFailures ? (
               <AlertCircle size={12} className="text-danger" />
             ) : (
@@ -152,14 +172,15 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
             data-testid="telemetry-status-badge"
             className={cn(
               'rounded-full px-2 py-0.5 font-mono text-[10px] font-medium border',
-              isRunning
-                ? 'border-accent/30 bg-accent/10 text-accent animate-pulse'
+              overall
+                ? OPEN_STATE[overall].className
                 : hasFailures
                   ? 'border-danger/30 bg-danger/10 text-danger'
                   : 'border-ok/30 bg-ok/10 text-ok'
             )}
           >
-            {isRunning ? 'Running' : hasFailures ? 'Failed' : 'Completed'}
+            {isRunning && <LiveDot />}
+            {overall ? OPEN_STATE[overall].label : hasFailures ? 'Failed' : 'Completed'}
           </span>
 
           <span className="flex items-center gap-1 font-mono text-[11px] text-ink-3">
@@ -218,6 +239,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
               <div className="space-y-2">
                 {actions.map((action, idx) => {
                   const statusInfo = detectActionStatus(action);
+                  const openState = openStates[idx];
                   const tierMeta = getToolTierMeta(action.tier);
                   const durationStr = formatLatency(action.durationMs);
                   const actionKey = action.actionId || `act_${idx}`;
@@ -265,14 +287,15 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
                             data-testid={`status-badge-${action.tool}`}
                             className={cn(
                               'rounded px-1.5 py-0.5 font-mono text-[10px] font-medium border',
-                              statusInfo.status === 'running'
-                                ? 'border-accent/30 bg-accent/10 text-accent animate-pulse'
+                              openState
+                                ? OPEN_STATE[openState].className
                                 : statusInfo.isError
                                   ? 'border-danger/30 bg-danger/10 text-danger'
                                   : 'border-ok/30 bg-ok/10 text-ok'
                             )}
                           >
-                            {statusInfo.statusLabel}
+                            {openState === 'running' && <LiveDot />}
+                            {openState ? OPEN_STATE[openState].label : statusInfo.statusLabel}
                           </span>
                         </div>
                       </div>
@@ -289,6 +312,12 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
                             </pre>
                           </div>
                         </div>
+                      )}
+
+                      {openState === 'unknown' && (
+                        <p className="mt-2 text-xs leading-relaxed text-ink-2">
+                          The connection ended before the result arrived. This action may or may not have finished. Check before you try it again.
+                        </p>
                       )}
 
                       {/* Tool Result: stdout / stderr / error */}

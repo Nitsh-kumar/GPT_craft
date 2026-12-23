@@ -1,5 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { CraftMode, Message, Model, ConversationResponse } from '../types';
+import { markUnfinishedUnknown } from '../components/chat/actionList';
 import { chatService } from '../services/chatService';
 import {
   appendMessageChunk,
@@ -183,7 +184,11 @@ export const useChat = () => {
 
       if (controller.signal.aborted) return;
       setMessages((prev) =>
-        prev.map((msg) => (msg.id === assistantMessageId ? markMessageComplete(msg, result) : msg))
+        prev.map((msg) => {
+          if (msg.id === assistantMessageId) return markMessageComplete(msg, result);
+          // The server withdraws an open approval when a new message is accepted.
+          return msg.approvalRequired ? { ...msg, approvalRequired: undefined } : msg;
+        })
       );
       if (!currentConversationId && result.conversationId) {
         setCurrentConversationId(result.conversationId);
@@ -192,7 +197,7 @@ export const useChat = () => {
       
     } catch (err: unknown) {
       setMessages((prev) =>
-        prev.map((msg) => (msg.id === assistantMessageId ? markMessageInterrupted(msg) : msg))
+        prev.map((msg) => (msg.id === assistantMessageId ? markUnfinishedUnknown(markMessageInterrupted(msg)) : msg))
       );
       if (err instanceof Error && err.name === 'AbortError') {
         console.log('Stream aborted by user');
@@ -284,20 +289,19 @@ export const useChat = () => {
         );
       } catch (err: unknown) {
         if (controller.signal.aborted) return;
-        const pending = !streamStarted && currentConversationId && pendingApproval
+        // After the stream has started, only a different, newer request can be open.
+        const pending = currentConversationId && pendingApproval
           ? await chatService.getPendingApproval(currentConversationId)
           : null;
         if (controller.signal.aborted) return;
         if (targetMessageId) {
           setMessages((prev) =>
-            prev.map((msg) =>
-              msg.id === targetMessageId
-                ? markMessageInterrupted(
-                    { ...msg, approvalRequired: undefined },
-                    pending?.actionId === actionId ? { preserveApproval: pending } : undefined
-                  )
-                : msg
-            )
+            prev.map((msg) => {
+              if (msg.id !== targetMessageId) return msg;
+              const newer = [msg.approvalRequired, pending].find((a) => a && a.actionId !== actionId);
+              const open = newer ?? (!streamStarted && pending ? pending : undefined);
+              return markUnfinishedUnknown(markMessageInterrupted({ ...msg, approvalRequired: open }));
+            })
           );
         }
         if (err instanceof Error && err.name === 'AbortError') {

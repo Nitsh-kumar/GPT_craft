@@ -75,7 +75,8 @@ export interface AgentActionTelemetry {
   args: Record<string, unknown>;
   tier: number;
   output?: string;
-  status?: 'running' | 'completed' | 'failed' | 'aborted' | 'rejected';
+  /** 'unknown': started, but the connection ended before a result arrived. */
+  status?: 'running' | 'completed' | 'failed' | 'aborted' | 'rejected' | 'unknown';
   durationMs?: number;
   startTime?: number;
   exitCode?: number;

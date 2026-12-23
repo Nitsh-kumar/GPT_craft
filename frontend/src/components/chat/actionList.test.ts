@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { joinApprovedResults } from './actionList.ts';
-import type { AgentActionTelemetry } from '../../types/index.ts';
+import { joinApprovedResults, markUnfinishedUnknown, openActionState } from './actionList.ts';
+import type { AgentActionTelemetry, Message } from '../../types/index.ts';
 
 const call = (actionId: string, over: Partial<AgentActionTelemetry> = {}): AgentActionTelemetry =>
   ({ actionId, tool: 'edit', args: { path: actionId }, tier: 2, startTime: 1, status: 'running', ...over });
@@ -30,4 +30,28 @@ test('unrelated entries are left alone', () => {
     [result('x')],
   ];
   for (const list of lists) assert.equal(joinApprovedResults(list), list);
+});
+
+const message = (over: Partial<Message>): Message => ({ id: 'm', role: 'assistant', content: '', timestamp: '', ...over });
+
+test('after a lost connection only the call that waits for approval stays open', () => {
+  const actions = [call('a'), call('b'), call('c', { output: 'ok', status: 'completed' })];
+  const states = (m: Message) => m.actions?.map((a) => a.status);
+  assert.deepEqual(states(markUnfinishedUnknown(message({ actions }))), ['unknown', 'unknown', 'completed']);
+  const approvalRequired = { actionId: 'x', tool: 'edit', tier: 2, parameters: { path: 'a' }, rationale: '' };
+  assert.deepEqual(states(markUnfinishedUnknown(message({ actions, approvalRequired }))), ['running', 'unknown', 'completed']);
+  // Two equal calls: the first was approved and lost, the second waits.
+  const twice = [call('a'), call('b', { args: { path: 'a' } })];
+  assert.deepEqual(states(markUnfinishedUnknown(message({ actions: twice, approvalRequired }))), ['unknown', 'running']);
+  const done = message({ actions: [actions[2]] });
+  assert.equal(markUnfinishedUnknown(done), done);
+});
+
+test('an action without a result is running only while the reply is live', () => {
+  const state = (live: boolean, awaitingApproval: boolean, action = call('a')) => openActionState(action, { live, awaitingApproval });
+  assert.equal(state(true, false), 'running');
+  assert.equal(state(false, false), 'unknown');
+  assert.equal(state(true, true), 'waiting');
+  assert.equal(state(true, false, call('a', { status: 'unknown' })), 'unknown');
+  assert.equal(state(true, false, result('a')), null);
 });

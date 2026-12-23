@@ -1,4 +1,4 @@
-import type { AgentActionTelemetry } from '../../types/index.ts';
+import type { AgentActionTelemetry, ApprovalRequiredEnvelope, Message } from '../../types/index.ts';
 
 /**
  * After an approval, a server may report the result under the approval's own id
@@ -23,4 +23,46 @@ export function joinApprovedResults(actions: AgentActionTelemetry[]): AgentActio
     changed = true;
   }
   return changed ? joined : actions;
+}
+
+const isUnfinished = (action: AgentActionTelemetry) => action.output === undefined && action.status === 'running';
+
+/** The unfinished call that an approval request is about. The two have different ids. */
+function awaitedCall(actions: AgentActionTelemetry[], approval?: ApprovalRequiredEnvelope): number {
+  let best = -1;
+  let bestScore = -1;
+  actions.forEach((action, i) => {
+    if (!approval || !isUnfinished(action) || action.tool !== approval.tool) return;
+    const score = Object.keys(action.args).filter(
+      (key) => key in approval.parameters && JSON.stringify(action.args[key]) === JSON.stringify(approval.parameters[key])
+    ).length;
+    // On a tie, the later call: an earlier one may have been approved already.
+    if (score >= bestScore) [best, bestScore] = [i, score];
+  });
+  return best;
+}
+
+/** After a lost connection nobody knows how a started action ended, so say that. */
+export function markUnfinishedUnknown(message: Message): Message {
+  if (!message.actions?.some(isUnfinished)) return message;
+  const waiting = awaitedCall(message.actions, message.approvalRequired);
+  return {
+    ...message,
+    actions: message.actions.map((action, i) =>
+      isUnfinished(action) && i !== waiting ? { ...action, status: 'unknown' as const } : action
+    ),
+  };
+}
+
+export type OpenActionState = 'running' | 'waiting' | 'unknown';
+
+/** State of an action without a result, or null when it has one. */
+export function openActionState(
+  action: AgentActionTelemetry,
+  { live, awaitingApproval }: { live: boolean; awaitingApproval: boolean }
+): OpenActionState | null {
+  if (action.status === 'unknown') return 'unknown';
+  if (!isUnfinished(action)) return null;
+  if (awaitingApproval) return 'waiting';
+  return live ? 'running' : 'unknown';
 }

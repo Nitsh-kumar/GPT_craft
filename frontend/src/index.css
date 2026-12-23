@@ -1,4 +1,8 @@
 @import "tailwindcss";
+/* Fonts ship with the app (SIL Open Font License 1.1); nothing is fetched from elsewhere. */
+@import "@fontsource-variable/inter/wght.css";
+@import "@fontsource-variable/outfit/wght.css";
+@import "@fontsource-variable/jetbrains-mono/wght.css";
 
 @variant dark (&:where(.dark, .dark *));
 
@@ -15,21 +19,26 @@
   --sunken: #f1f5f9;
   --ink: #0f172a;
   --ink-2: #334155;
-  --ink-3: #64748b;
+  --ink-3: #596880;
   --line: #e2e8f0;
   --line-strong: #cbd5e1;
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
   --accent-soft: #eff6ff;
   --on-accent: #ffffff;
   --ember: var(--accent);
   --ember-hover: var(--accent-hover);
   --ember-soft: var(--accent-soft);
   --on-ember: var(--on-accent);
-  --danger: #dc2626;
+  --danger: #b91c1c;
   --danger-soft: #fef2f2;
-  --warn: #d97706;
-  --ok: #16a34a;
+  --warn: #92400e;
+  --ok: #166534;
+  /* Backgrounds that carry white text. Text and icons use the colours above. */
+  --accent-fill: #2563eb;
+  --accent-fill-hover: #1d4ed8;
+  --danger-fill: #dc2626;
+  --ok-fill: #15803d;
   --shadow-color: 15 23 42;
 }
 
@@ -44,9 +53,9 @@
   --ink-3: #94a3b8;
   --line: #1e293b;
   --line-strong: #334155;
-  --accent: #3b82f6;
-  --accent-hover: #60a5fa;
-  --accent-soft: rgba(59, 130, 246, 0.15);
+  --accent: #60a5fa;
+  --accent-hover: #93c5fd;
+  --accent-soft: rgba(59, 130, 246, 0.12);
   --on-accent: #ffffff;
   --ember: var(--accent);
   --ember-hover: var(--accent-hover);
@@ -60,9 +69,9 @@
 }
 
 @theme {
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-display: 'Outfit', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Consolas, monospace;
+  --font-sans: 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-display: 'Outfit Variable', 'Inter Variable', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, 'SFMono-Regular', Consolas, monospace;
 
   --color-brand-cyan: #22d3ee;
   --color-brand-teal: #0d9488;
@@ -90,11 +99,19 @@
   --color-danger-soft: var(--danger-soft);
   --color-warn: var(--warn);
   --color-ok: var(--ok);
+
+  /* bg-accent, bg-danger and similar use the fill colours; text-* and border-* do not. */
+  --background-color-accent: var(--accent-fill);
+  --background-color-accent-hover: var(--accent-fill-hover);
+  --background-color-ember: var(--accent-fill);
+  --background-color-ember-hover: var(--accent-fill-hover);
+  --background-color-danger: var(--danger-fill);
+  --background-color-ok: var(--ok-fill);
 }
 
 @layer utilities {
   .font-display {
-    font-family: 'Outfit', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: 'Outfit Variable', 'Inter Variable', -apple-system, BlinkMacSystemFont, sans-serif;
   }
   .shadow-lift {
     box-shadow:
@@ -128,6 +145,11 @@
   :focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
+  }
+
+  /* Room for the focus outline when a control is scrolled into view. */
+  :where(a, button, input, select, textarea, [tabindex]) {
+    scroll-margin-block: 8px;
   }
 
   textarea,

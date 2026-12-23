@@ -4,46 +4,45 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   Edit3,
   FileCode,
   Loader2,
+  RotateCw,
   ShieldAlert,
   Terminal,
   X,
 } from 'lucide-react';
-import { ApprovalRequiredEnvelope } from '../../types';
+import { ApprovalAnswer, ApprovalRequiredEnvelope } from '../../types';
 import { cn } from '../../utils/cn';
 import { parseUnifiedDiff } from '../../utils/telemetry';
+import { approvalKind, shortTarget } from './approvalTarget';
+import { hasInexactNumber, mayBeRounded, readableJson } from './exactNumbers';
 import { hasHidden } from './hiddenCharacters';
+import { describeLineEndings, forTextField, restoreLineEndings } from './lineEndings';
+import { useAnswerGuard } from './useAnswerGuard';
 import { VisibleText } from './VisibleText';
 
 interface ApprovalCardProps {
   approval: ApprovalRequiredEnvelope;
   onDecision: (
     actionId: string,
-    decision: 'approve' | 'modify' | 'reject',
+    decision: ApprovalAnswer,
     modifiedParams?: Record<string, unknown>,
     feedback?: string
   ) => void;
   disabled?: boolean;
+  /** Another request of the same turn came before this one. */
+  isNext?: boolean;
 }
 
-type Kind = 'command' | 'edit' | 'other';
-
-// Only the app's own two tools get a special view. Any other tool may use the
-// same value names for something else, so its values are listed as they are.
-const kindOf = (tool: string, values: Record<string, unknown>): Kind => {
-  if (tool === 'run_terminal_command' && typeof values.command === 'string') return 'command';
-  if (tool === 'edit_workspace_file' && typeof values.path === 'string' && values.path) return 'edit';
-  return 'other';
-};
-
-const asText = (value: unknown) => (typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '');
+const asText = (value: unknown) => (typeof value === 'string' ? value : readableJson(value));
 
 /** Reads an edited value back in its original type. */
 const fromText = (text: string, original: unknown): { value: unknown } | { problem: string } => {
   if (typeof original === 'string') return { value: text };
+  if (hasInexactNumber(text)) return { problem: 'This number has more digits than can be sent exactly' };
   try {
     return { value: JSON.parse(text) as unknown };
   } catch {
@@ -67,7 +66,7 @@ const EditField = ({ name, value, onChange, rows = 1, problem }: {
       <span className="mb-1 block font-mono text-[11px] text-ink-3"><VisibleText text={name} /></span>
       <textarea
         rows={rows}
-        value={value}
+        value={forTextField(value)}
         onChange={(e) => onChange(e.target.value)}
         spellCheck={false}
         aria-invalid={Boolean(problem)}
@@ -84,13 +83,15 @@ const EditField = ({ name, value, onChange, rows = 1, problem }: {
   </div>
 );
 
+let answeredByKey = false;
+
 /**
  * Asks for one decision about one action. What is typed here belongs to that
  * action, so render it with the action id as its key.
  */
-export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision, disabled = false }) => {
+export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision, disabled = false, isNext = false }) => {
   const values = approval.parameters ?? {};
-  const kind = kindOf(approval.tool, values);
+  const kind = approvalKind(approval);
   const isCommand = kind === 'command';
   const command = asText(values.command ?? '');
   const targetPath = asText(values.path ?? '');
@@ -104,7 +105,17 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
     return true;
   });
 
-  const editable: string[] = isCommand ? ['command'] : kind === 'edit' ? ['path', 'content'] : Object.keys(values);
+  // Long numbers are shown as the server sent them. They cannot be edited here, and are
+  // left out of a changed request, so that the server keeps its own exact values.
+  const exactText = (name: string) =>
+    approval.exactText && Object.hasOwn(approval.exactText, name) ? approval.exactText[name] : undefined;
+  const isLocked = (name: string) => exactText(name) !== undefined || mayBeRounded(values[name]);
+  const isExact = Object.keys(values).every((name) => exactText(name) !== undefined || !mayBeRounded(values[name]));
+  const locked = kind === 'other' ? Object.keys(values).filter(isLocked) : [];
+  const lineEndings = kind === 'edit' ? describeLineEndings(asText(values.content ?? '')) : null;
+  const mustCheck = Boolean(approval.answerUnknown) || !isExact;
+
+  const editable: string[] = isCommand ? ['command'] : kind === 'edit' ? ['path', 'content'] : Object.keys(values).filter((name) => !isLocked(name));
   const [mode, setMode] = useState<'view' | 'modify' | 'reject'>('view');
   const [edited, setEdited] = useState<Record<string, string>>(() =>
     Object.fromEntries(editable.map((name) => [name, asText(values[name] ?? (kind === 'edit' ? '' : values[name]))]))
@@ -122,6 +133,17 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
   const formRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLParagraphElement>(null);
   const actionsRef = useRef<HTMLDivElement>(null);
+  const { isReady, wasRefused, mayAnswer } = useAnswerGuard(actionsRef);
+  const isInactive = disabled || !isReady;
+
+  // Someone who answered the last request with a key would lose their place with it.
+  // They go to the new card, never to one of its buttons.
+  useEffect(() => {
+    if (answeredByKey && (!document.activeElement || document.activeElement === document.body)) {
+      cardRef.current?.focus({ preventScroll: true });
+    }
+    answeredByKey = false;
+  }, []);
 
   // Nothing may be cut off without a sign, whichever part scrolls.
   const checkMore = useCallback(() => {
@@ -171,15 +193,24 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
     setTimeout(() => setCommandCopied(false), 2000);
   };
 
-  const handleConfirmModify = () => {
-    const changed = Object.fromEntries(read.flatMap(([name, result]) => ('value' in result ? [[name, result.value]] : [])));
-    onDecision(approval.actionId, 'modify', kind === 'edit' ? { ...changed, mode: values.mode || 'write' } : changed);
+  const answer = (click: React.MouseEvent, ...decision: Parameters<ApprovalCardProps['onDecision']>) => {
+    if (!mayAnswer(click)) return;
+    answeredByKey = click.detail === 0;
+    onDecision(...decision);
     setMode('view');
   };
 
-  const handleConfirmReject = () => {
-    onDecision(approval.actionId, 'reject', undefined, feedback.trim() || 'Action rejected by user');
-    setMode('view');
+  const openForm = (click: React.MouseEvent, form: 'modify' | 'reject') => {
+    if (mayAnswer(click)) setMode(form);
+  };
+
+  const handleConfirmModify = (click: React.MouseEvent) => {
+    const changed = Object.fromEntries(read.flatMap(([name, result]) => ('value' in result ? [[name, result.value]] : [])));
+    answer(click, approval.actionId, 'modify', kind === 'edit' ? { ...changed, mode: values.mode || 'write' } : changed);
+  };
+
+  const handleConfirmReject = (click: React.MouseEvent) => {
+    answer(click, approval.actionId, 'reject', undefined, feedback.trim() || 'Action rejected by user');
   };
 
   return (
@@ -192,8 +223,13 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
       tabIndex={-1}
       className="approval-card my-3 flex scroll-my-3 flex-col overflow-clip rounded-xl border border-warn/40 bg-surface shadow-lift"
     >
+      {isNext && (
+        <p data-testid="approval-next" className="shrink-0 truncate bg-accent px-4 py-0.5 text-[11px] font-semibold text-on-accent">
+          Next request: <VisibleText plain text={shortTarget(approval)} />
+        </p>
+      )}
       {/* Header */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-line bg-warn/10 px-4 py-2.5">
+      <div className="approval-header flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-line bg-warn/10 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-warn/20 text-warn">
             <ShieldAlert size={14} />
@@ -207,6 +243,16 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
         </div>
         <span className="font-mono text-[11px] font-medium text-warn @max-lg:hidden">Approval Required</span>
       </div>
+
+      {mustCheck && (
+        <p role="status" className="shrink-0 border-b border-line bg-warn/10 px-4 py-1.5 text-xs text-ink">
+          {approval.answerUnknown ? (
+            <><strong className="font-semibold">Result unknown.</strong> Your answer may or may not have arrived.</>
+          ) : (
+            <><strong className="font-semibold">Not complete.</strong> A long number (≈) could not be loaded exactly.</>
+          )}
+        </p>
+      )}
 
       {/* Details: everything that will run, in full */}
       <div
@@ -251,6 +297,10 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
           </div>
         )}
 
+        {lineEndings && (
+          <p className="text-ink-2">The new content has <strong className="font-semibold text-ink">{lineEndings}</strong>.</p>
+        )}
+
         {listed.length > 0 && (
           <div>
             <span className={label}>{kind === 'other' ? 'Values that will be sent' : 'Other values'}</span>
@@ -259,7 +309,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
                 <div key={name} className="grid gap-x-3 gap-y-0.5 px-3 py-1.5 font-mono text-xs @lg:grid-cols-[minmax(5rem,10rem)_1fr]">
                   <dt className={cn('text-ink-3', wrapped)}><VisibleText text={name} /></dt>
                   <dd className={cn('min-w-0 text-ink', wrapped)}>
-                    {value === '' ? <span className="text-ink-3">(empty)</span> : <VisibleText plain={typeof value !== 'string'} text={asText(value)} />}
+                    {value === '' ? <span className="text-ink-3">(empty)</span> : <VisibleText plain={typeof value !== 'string'} text={exactText(name) ?? asText(value)} />}
                   </dd>
                 </div>
               ))}
@@ -288,10 +338,19 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
                 name={kind === 'other' ? name : { command: 'Shell Command', path: 'File Path', content: 'New Content' }[name]!}
                 rows={name === 'content' && kind === 'edit' ? 8 : 2}
                 value={edited[name]}
-                onChange={(value) => setEdited((all) => ({ ...all, [name]: value }))}
+                onChange={(text) => setEdited((all) => ({
+                  ...all,
+                  [name]: typeof values[name] === 'string' ? restoreLineEndings(values[name], text) : text,
+                }))}
                 problem={'problem' in result ? result.problem : undefined}
               />
             ))}
+            {locked.length > 0 && (
+              <p className="text-xs text-ink-2">
+                Stays as it is, because its number is too long to edit here:{' '}
+                <span className="font-mono"><VisibleText text={locked.join(', ')} /></span>
+              </p>
+            )}
           </div>
         )}
 
@@ -328,7 +387,10 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
                 data-testid="diff-viewer"
                 className="select-text divide-y divide-line/20 overflow-clip rounded-lg border border-line bg-sunken font-mono text-[11px] leading-relaxed"
               >
-                {parseUnifiedDiff(approval.diff).map((line, idx) => (
+                {parseUnifiedDiff(
+                  // The parser takes one CR from each line end; the second one stays visible.
+                  approval.diff?.replaceAll('\r\n', '\r\r\n')
+                ).map((line, idx) => (
                   <div
                     key={idx}
                     className={cn(
@@ -359,57 +421,72 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
       <div
         ref={actionsRef}
         data-approval-actions
-        className="approval-actions flex shrink-0 items-center justify-end gap-2 rounded-b-xl border-t border-line bg-surface px-4 py-2.5"
+        className="approval-actions flex shrink-0 flex-wrap items-center justify-end gap-2 rounded-b-xl border-t border-line bg-surface px-4 py-2.5"
       >
-        {hasMore && (
+        {wasRefused && (
+          // Above the row, because buttons that shift would be missed by the next click.
+          <p role="status" className="pointer-events-none absolute right-4 bottom-full mb-1 rounded-md bg-ink px-2 py-1 text-xs font-medium text-canvas">
+            This request is new. Move the pointer, then click again.
+          </p>
+        )}
+        <div className="mr-auto flex items-center gap-2">
+          {hasMore && (
+            // Beside the buttons, so that it never covers what it leads to.
+            <button
+              type="button"
+              onClick={showMore}
+              aria-label="More below"
+              className="inline-flex items-center gap-1 rounded-full bg-ink px-2 py-1 text-[11px] font-medium text-canvas"
+            >
+              <ArrowDown size={12} aria-hidden />
+              <span className="@max-md:hidden">More<span className="@max-lg:hidden"> below</span></span>
+            </button>
+          )}
+          {isInactive && !mustCheck && <span className="text-xs text-ink-2 @max-lg:hidden">Wait…</span>}
+        </div>
+        {mustCheck ? (
           <button
             type="button"
-            onClick={showMore}
-            className="absolute bottom-full left-1/2 mb-1.5 inline-flex -translate-x-1/2 items-center gap-1 rounded-full bg-ink px-2.5 py-1 text-[11px] font-medium text-canvas shadow-lift"
+            onClick={() => onDecision(approval.actionId, 'check')}
+            disabled={disabled}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <ArrowDown size={12} aria-hidden />
-            More below
+            {disabled ? <Loader2 size={13} aria-hidden className="animate-spin" /> : <RotateCw size={13} aria-hidden />}
+            Check again
           </button>
-        )}
-        {disabled && (
-          <span role="status" className="mr-auto inline-flex items-center gap-1.5 text-xs text-ink-2">
-            <Loader2 size={13} aria-hidden className="animate-spin" />
-            Please wait…
-          </span>
-        )}
-        {mode === 'view' ? (
+        ) : mode === 'view' ? (
           <>
             <button
               type="button"
               data-testid="approval-reject-btn"
-              onClick={() => setMode('reject')}
-              disabled={disabled}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-raised px-3 py-1.5 text-xs font-medium text-danger transition-colors hover:border-danger/40 hover:bg-danger-soft disabled:opacity-50"
+              onClick={(e) => openForm(e, 'reject')}
+              disabled={isInactive}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-raised px-3 py-1.5 text-xs font-medium text-danger transition-colors hover:border-danger/40 hover:bg-danger-soft disabled:cursor-not-allowed disabled:opacity-50"
             >
               <X size={13} />
-              <span>Reject<span className="@max-lg:hidden"> with Feedback</span></span>
+              <span>Reject<span className="@max-2xl:hidden"> with Feedback</span></span>
             </button>
             {editable.length > 0 && (
               <button
                 type="button"
                 data-testid="approval-modify-btn"
-                onClick={() => setMode('modify')}
-                disabled={disabled}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-raised px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-line-strong hover:bg-surface disabled:opacity-50"
+                onClick={(e) => openForm(e, 'modify')}
+                disabled={isInactive}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-raised px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-line-strong hover:bg-surface disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Edit3 size={13} />
-                <span>Modify<span className="@max-lg:hidden">{isCommand ? ' Command' : kind === 'edit' ? ' Diff' : ' Values'}</span></span>
+                <span>Modify<span className="@max-2xl:hidden">{isCommand ? ' Command' : kind === 'edit' ? ' Diff' : ' Values'}</span></span>
               </button>
             )}
             <button
               type="button"
               data-testid="approval-approve-btn"
-              onClick={() => onDecision(approval.actionId, 'approve')}
-              disabled={disabled}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-ok px-3.5 py-1.5 text-xs font-medium text-white shadow-sm transition hover:brightness-90 disabled:opacity-50"
+              onClick={(e) => answer(e, approval.actionId, 'approve')}
+              disabled={isInactive}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-ok px-3.5 py-1.5 text-xs font-medium text-white shadow-sm transition hover:brightness-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <Check size={13} />
-              <span>Approve<span className="@max-lg:hidden"> & Run</span></span>
+              {isInactive ? <Clock size={13} aria-hidden /> : <Check size={13} aria-hidden />}
+              <span>Approve<span className="@max-2xl:hidden"> & Run</span></span>
             </button>
           </>
         ) : (
@@ -426,8 +503,8 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
                 type="button"
                 data-testid="approval-submit-modify-btn"
                 onClick={handleConfirmModify}
-                disabled={disabled || !isValid}
-                className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
+                disabled={isInactive || !isValid}
+                className="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Submit Modified
               </button>
@@ -436,8 +513,8 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
                 type="button"
                 data-testid="approval-confirm-reject-btn"
                 onClick={handleConfirmReject}
-                disabled={disabled}
-                className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-white hover:brightness-90 disabled:opacity-50"
+                disabled={isInactive}
+                className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-white hover:brightness-90 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Confirm Rejection
               </button>

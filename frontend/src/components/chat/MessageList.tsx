@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Message, CraftMode } from '../../types';
+import { ApprovalAnswer, Message, CraftMode } from '../../types';
+import { announceApproval } from './approvalTarget';
 import { MessageBubble } from './MessageBubble';
 import { Compass, Code2, Lightbulb, ShieldAlert, Sparkles, ArrowUpRight, Bot } from 'lucide-react';
 import { cn } from '../../utils/cn';
@@ -13,7 +14,7 @@ interface MessageListProps {
   onQuickPrompt?: (prompt: string, mode?: CraftMode) => void;
   onApprovalDecision?: (
     actionId: string,
-    decision: 'approve' | 'modify' | 'reject',
+    decision: ApprovalAnswer,
     modifiedParams?: Record<string, unknown>,
     feedback?: string
   ) => void;
@@ -131,8 +132,9 @@ export const MessageList = ({
         // A decision is needed: keep the card in view, even with text below it.
         const area = scroller.getBoundingClientRect();
         const box = card.getBoundingClientRect();
-        const above = box.top - CARD_MARGIN - area.top;
-        const below = box.bottom + CARD_MARGIN - area.bottom;
+        const margin = area.height < 200 ? 2 : CARD_MARGIN;
+        const above = box.top - margin - area.top;
+        const below = box.bottom + margin - area.bottom;
         // A card larger than the area opens at its start, then moves freely.
         const isTall = below > above;
         if (openAtStartRef.current && isTall) scroller.scrollTop += above;
@@ -141,7 +143,6 @@ export const MessageList = ({
       } else {
         scroller.scrollTop = scroller.scrollHeight;
       }
-      openAtStartRef.current = false;
       lastTopRef.current = scroller.scrollTop;
     }
     checkCard();
@@ -159,6 +160,8 @@ export const MessageList = ({
     const scroller = scrollerRef.current;
     if (!scroller) return;
     const top = scroller.scrollTop;
+    // From the first scroll on, the reader decides which part of a tall card is in view.
+    if (top !== lastTopRef.current) openAtStartRef.current = false;
     const toEnd = scroller.scrollHeight - scroller.clientHeight - top;
     if (isEmpty) followRef.current = top === 0;
     else if (top < lastTopRef.current) followRef.current = toEnd < 2;
@@ -183,11 +186,18 @@ export const MessageList = ({
   }, [lastPromptId, isEmpty]);
 
   // A request for approval comes into view only for a reader who is at the end.
-  const approvalId = newestFirst.find((m) => m.approvalRequired)?.approvalRequired?.actionId;
+  const approval = newestFirst.find((m) => m.approvalRequired)?.approvalRequired;
+  const approvalId = approval?.actionId;
   useLayoutEffect(() => {
     openAtStartRef.current = Boolean(approvalId);
     showNewest();
   }, [lastPromptId, approvalId, showNewest]);
+
+  // Counts the requests of one turn, so that a new card is not taken for the last one.
+  const [request, setRequest] = useState<{ id?: string; promptId?: string; number: number }>({ number: 0 });
+  if (approvalId && approvalId !== request.id) {
+    setRequest({ id: approvalId, promptId: lastPromptId, number: request.promptId === lastPromptId ? request.number + 1 : 1 });
+  }
 
   const firstName = userName?.split(' ')[0] || userName?.split('@')[0] || 'Maker';
   const lastIsEmptyAssistant =
@@ -284,6 +294,7 @@ export const MessageList = ({
                   modeName={message.modeUsed || selectedMode}
                   isStreaming={isGenerating && index === messages.length - 1}
                   isBusy={isGenerating && Boolean(message.approvalRequired)}
+                  isNextRequest={request.number > 1 && message.approvalRequired?.actionId === request.id}
                   onApprovalDecision={onApprovalDecision}
                 />
               ))}
@@ -303,6 +314,9 @@ export const MessageList = ({
           )}
         </div>
       </div>
+      <p role="status" data-testid="approval-announcement" className="sr-only">
+        {approval && announceApproval(approval, request.number)}
+      </p>
       <div role="status" className="pointer-events-none absolute inset-x-0 bottom-2 z-10 flex justify-center">
         {cardOutOfView && (
           <button

@@ -284,12 +284,22 @@
 .approval-card { max-height: calc(100cqh - 2rem); }
 .approval-details { min-height: 0; overflow-y: auto; }
 .approval-actions { position: sticky; bottom: 0; }
+@container (max-height: 12rem) {
+  .approval-header, .approval-actions { padding-block: 0.25rem; }
+}
 @container (max-height: 22rem) {
   .approval-card { max-height: none; }
   .approval-details { overflow-y: visible; }
 }
 /* Then a waiting decision gets the space; the message box stays usable. */
 @media (max-height: 30rem) {
+  /* The message itself is enough; its heading and margins would hide the chat. */
+  main [data-testid="chat-error-banner"] {
+    margin-top: 0.25rem;
+    padding: 0.25rem 0.75rem;
+    h3 { display: none; }
+    p { margin: 0; max-height: 3.75rem; overflow-y: auto; }
+  }
   main:has([data-approval-card]) {
     [data-composer] { padding-block: 0.25rem 0.5rem; }
     [data-composer-box] { display: flex; align-items: center; }

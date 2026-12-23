@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { AgentActionTelemetry } from '../../types';
 import { cn } from '../../utils/cn';
+import { readableJson } from './exactNumbers';
 import { joinApprovedResults, openActionState, type OpenActionState } from './actionList';
 import {
   formatLatency,
@@ -50,7 +51,8 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
   defaultExpanded = false,
   className,
 }) => {
-  const [isExpanded, setIsExpanded] = useState(defaultExpanded);
+  const [openedAtFirst] = useState(defaultExpanded);
+  const [readerChoice, setReaderChoice] = useState<boolean | null>(null);
   const [copiedActionId, setCopiedActionId] = useState<string | null>(null);
 
   const actions = useMemo(() => joinApprovedResults(reportedActions), [reportedActions]);
@@ -70,6 +72,8 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
         ? 'unknown'
         : null;
   const isRunning = overall === 'running';
+  // An unknown result needs a look, so it opens unless the reader closed it.
+  const isExpanded = readerChoice ?? (openedAtFirst || overall === 'unknown');
 
   const hasFailures = actions.some(
     (a) => detectActionStatus(a).isError && a.status !== 'aborted'
@@ -101,7 +105,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
         type="button"
         data-testid="telemetry-drawer-toggle"
         aria-expanded={isExpanded}
-        onClick={() => setIsExpanded((prev) => !prev)}
+        onClick={() => setReaderChoice(!isExpanded)}
         className="flex w-full items-center justify-between gap-3 bg-sunken/40 px-3.5 py-2.5 text-left -outline-offset-2 transition-colors hover:bg-sunken/70"
       >
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
@@ -308,7 +312,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
                           </span>
                           <div className="rounded border border-line bg-sunken/70 p-2 font-mono text-ink-2 overflow-x-auto max-h-32">
                             <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">
-                              {JSON.stringify(action.args, null, 2)}
+                              {readableJson(action.args)}
                             </pre>
                           </div>
                         </div>

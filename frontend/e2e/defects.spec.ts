@@ -812,3 +812,348 @@ test('the start screen makes no false claims', async ({ page }) => {
   await expect(page.locator('h1')).toBeVisible();
   await expect(page.locator('main')).not.toContainText(/groq|lpu|⌘K|mixture of experts/i);
 });
+
+const edit = (id: string, path: string, over: Record<string, unknown> = {}) =>
+  approval({ actionId: id, parameters: { path, content: path }, diff: `+${path}`, ...over });
+const centre = async (target: Locator) => {
+  const box = (await target.boundingBox())!;
+  return [box.x + box.width / 2, box.y + box.height / 2] as const;
+};
+const failLookups = async (page: Page) => {
+  await page.unroute('**/chat/1/approval');
+  await page.route('**/chat/1/approval', (r) => r.fulfill({ status: 500, json: { detail: 'Lookup failed' } }));
+};
+const answerLookups = async (page: Page, body: string) => {
+  await page.unroute('**/chat/1/approval');
+  await page.route('**/chat/1/approval', (r) => r.fulfill({ contentType: 'application/json', body }));
+};
+
+test.describe('a new request cannot be answered before it was seen', () => {
+  const decide = (page: Page) => page.getByTestId('approval-approve-btn');
+
+  for (const [layout, second] of [['edit', edit('act_2', 'second.md')], ['command', command({ actionId: 'act_2', parameters: { command: 'make two' } })]] as const) {
+    for (const wait of [0, 200, 400, 1500]) {
+      test(`a second click in the same place after ${wait} ms decides nothing (${layout})`, async ({ page }) => {
+        await open(page);
+        const stream = await controlStream(page);
+        await askFor(page, stream, edit('act_1', 'first.md'));
+        const [x, y] = await centre(decide(page));
+        await page.mouse.click(x, y);
+        await stream.feed(sse('approval_required', second));
+        await stream.end('interrupted');
+        await expect(page.getByTestId('approval-card')).toContainText('Next request');
+        await page.waitForTimeout(wait);
+        await page.mouse.click(x, y);
+        await page.waitForTimeout(1300 - Math.min(wait, 1200));
+        await page.mouse.click(x, y);
+        expect(await stream.decisions()).toHaveLength(1);
+        // It says what to do, and moving the pointer is enough.
+        await expect(page.getByTestId('approval-card')).toContainText('Move the pointer');
+        await page.mouse.move(x - 10, y);
+        await page.mouse.click(x, y);
+        await expect.poll(async () => (await stream.decisions()).at(-1)).toEqual({ actionId: 'act_2', decision: 'approve' });
+      });
+    }
+  }
+
+  for (const [way, open_, submit] of [
+    ['modify', 'approval-modify-btn', 'approval-submit-modify-btn'], ['reject', 'approval-reject-btn', 'approval-confirm-reject-btn'],
+  ] as const) {
+    test(`a second click on the button that sends ${way} does not approve the next request`, async ({ page }) => {
+      await open(page);
+      const stream = await controlStream(page);
+      await askFor(page, stream, edit('act_1', 'first.md'));
+      await page.getByTestId(open_).click();
+      const [x, y] = await centre(page.getByTestId(submit));
+      await page.mouse.move(x, y);
+      await page.mouse.click(x, y);
+      await stream.feed(sse('approval_required', edit('act_2', 'second.md')));
+      await stream.end('interrupted');
+      await expect(decide(page)).toBeEnabled();
+      await page.mouse.click(x, y);
+      expect(await stream.decisions()).toHaveLength(1);
+      for (const id of [open_, submit]) await page.getByTestId(id).click();
+      await expect.poll(async () => (await stream.decisions()).length).toBe(2);
+    });
+  }
+
+  test('its buttons wait for a second, and it is announced as the next request', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await open(page);
+    const stream = await controlStream(page);
+    await askFor(page, stream, edit('act_1', 'first.md'));
+    await decide(page).click();
+    await stream.feed(sse('approval_required', edit('act_2', 'second.md')));
+    await stream.end('interrupted');
+    await expect(page.getByTestId('approval-target')).toHaveText('second.md');
+    const since = Date.now();
+    for (const id of ['approval-approve-btn', 'approval-modify-btn', 'approval-reject-btn']) await expect(page.getByTestId(id)).toBeDisabled();
+    await expect(page.getByTestId('approval-next')).toHaveText('Next request: second.md');
+    await expect(page.getByTestId('approval-announcement')).toHaveText(/next request.*edit_workspace_file.*second\.md/i);
+    await expect(page.getByTestId('approval-announcement')).toHaveAttribute('role', 'status');
+    await expect(decide(page)).toBeEnabled();
+    expect(Date.now() - since).toBeGreaterThan(700);
+  });
+
+  test('a held key does not answer it, and focus is not on a button', async ({ page }) => {
+    await open(page);
+    const stream = await controlStream(page);
+    await askFor(page, stream, edit('act_1', 'first.md'));
+    await decide(page).focus();
+    await page.keyboard.down('Enter');
+    await expect.poll(async () => (await stream.decisions()).length).toBe(1);
+    await stream.feed(sse('approval_required', edit('act_2', 'second.md')));
+    await stream.end('interrupted');
+    await expect(decide(page)).toBeEnabled();
+    // The keyboard stays at the new request, but not on a button.
+    await expect(page.getByTestId('approval-card')).toBeFocused();
+    for (const key of ['Enter', ' ']) {
+      await page.keyboard.down(key);
+      await decide(page).focus();
+      for (let i = 0; i < 5; i += 1) await page.keyboard.down(key);
+      await page.keyboard.up(key);
+      await page.getByTestId('approval-card').focus();
+    }
+    expect(await stream.decisions()).toHaveLength(1);
+    await decide(page).focus();
+    await page.keyboard.press('Enter');
+    await expect.poll(async () => (await stream.decisions()).length).toBe(2);
+  });
+
+  test('touch works after the wait', async ({ browser, baseURL }) => {
+    const context = await browser.newContext({ baseURL, hasTouch: true, viewport: { width: 800, height: 700 } });
+    const page = await context.newPage();
+    await open(page);
+    const stream = await controlStream(page);
+    await askFor(page, stream, edit('act_1', 'first.md'));
+    const [x, y] = await centre(decide(page));
+    await page.touchscreen.tap(x, y);
+    await expect.poll(async () => (await stream.decisions()).length).toBe(1);
+    await stream.feed(sse('approval_required', edit('act_2', 'second.md')));
+    await stream.end('interrupted');
+    await expect(page.getByTestId('approval-target')).toHaveText('second.md');
+    await page.touchscreen.tap(x, y);
+    await expect(decide(page)).toBeEnabled();
+    expect(await stream.decisions()).toHaveLength(1);
+    await page.touchscreen.tap(...await centre(decide(page)));
+    await expect.poll(async () => (await stream.decisions()).length).toBe(2);
+    await context.close();
+  });
+
+  for (const how of ['hidden', 'unfocused'] as const) {
+    test(`the wait starts when a ${how} window is looked at again`, async ({ page }) => {
+      await open(page);
+      const stream = await controlStream(page);
+      await page.goto('/chat');
+      await send(page, 'Do it', true);
+      await page.evaluate((kind) => {
+        if (kind === 'hidden') Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+        else Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false });
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new Event('blur'));
+      }, how);
+      await stream.feed(sse('approval_required', edit('act_1', 'first.md')));
+      await stream.end('interrupted');
+      await page.waitForTimeout(1600);
+      await expect(decide(page)).toBeDisabled();
+      await page.evaluate(() => {
+        Reflect.deleteProperty(document, 'visibilityState');
+        Reflect.deleteProperty(document, 'hasFocus');
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new Event('focus'));
+      });
+      await page.waitForTimeout(400);
+      await expect(decide(page)).toBeDisabled();
+      await expect(decide(page)).toBeEnabled();
+    });
+  }
+
+  test('the wait starts when a reader who scrolled up comes to it', async ({ page }) => {
+    await page.setViewportSize({ width: 900, height: 600 });
+    await open(page, { history: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: longText(80) }] });
+    const stream = await controlStream(page);
+    await openSaved(page);
+    await send(page, 'Edit', true);
+    await stream.feed(sse('thought', { thought: 'Look first' }));
+    await scroller(page).hover();
+    await page.mouse.wheel(0, -900);
+    await expect.poll(() => distanceFromEnd(page)).toBeGreaterThan(500);
+    await stream.feed(sse('approval_required', approval()));
+    await stream.end('interrupted');
+    await page.waitForTimeout(1500);
+    await page.getByRole('button', { name: 'Approval needed' }).click();
+    await expectFullyShown(page, page.getByTestId('approval-card'));
+    await expect(decide(page)).toBeDisabled({ timeout: 300 });
+    await expect(decide(page)).toBeEnabled();
+  });
+});
+
+test.describe('numbers that a browser would round', () => {
+  const BIG = '9007199254740993';
+  const body = JSON.stringify(external({ id: 1, list: [{ n: 2 }], note: 'a', count: 3 })).replace('"id":1', `"id":${BIG}`).replace('"n":2', '"n":-12345678901234567890');
+
+  for (const from of ['saved', 'streamed'] as const) {
+    test(`are shown exactly and never sent back changed (${from})`, async ({ page }) => {
+      await open(page, { history: [{ role: 'user', content: 'Go' }] });
+      await answerLookups(page, body);
+      const stream = await controlStream(page);
+      if (from === 'saved') await openSaved(page);
+      else {
+        await page.goto('/chat');
+        await send(page, 'Do it', true);
+        await stream.feed(`event: action_call\ndata: {"actionId":"c1","tool":"send_email","args":{"id":${BIG}},"tier":3}\n\n`);
+        await stream.feed(`event: approval_required\ndata: ${body}\n\n`);
+        await stream.end('interrupted');
+        // Its exact form is not known there, so it is not given as exact.
+        await expect(page.getByTestId('telemetry-drawer')).not.toContainText(/(?<!≈)900719925474099/);
+      }
+      const values = page.getByTestId('approval-values');
+      await expect(values).toContainText(BIG);
+      await expect(values).toContainText('-12345678901234567890');
+      await page.getByTestId('approval-modify-btn').click();
+      await expect(page.getByRole('textbox', { name: 'id' })).toHaveCount(0);
+      await page.getByRole('textbox', { name: 'count' }).fill(BIG);
+      await expect(page.getByTestId('approval-submit-modify-btn')).toBeDisabled();
+      await page.getByRole('textbox', { name: 'count' }).fill('4');
+      await page.getByRole('textbox', { name: 'note' }).fill('b');
+      await page.getByTestId('approval-submit-modify-btn').click();
+      // The server keeps the values that are not sent.
+      await expect.poll(async () => (await stream.decisions()).at(-1)).toEqual({
+        actionId: 'act_1', decision: 'modify', modifiedParams: { note: 'b', count: 4 },
+      });
+    });
+  }
+
+  test('block the decision while their exact value is not known', async ({ page }) => {
+    await open(page);
+    await failLookups(page);
+    const stream = await controlStream(page);
+    await page.goto('/chat');
+    await send(page, 'Do it', true);
+    await stream.feed(`event: approval_required\ndata: ${body}\n\n`);
+    await stream.end('interrupted');
+    await expect(page.getByTestId('approval-values')).toContainText('≈9007199254740992');
+    await expect(page.getByTestId('approval-approve-btn')).toHaveCount(0);
+    await answerLookups(page, body);
+    await page.getByRole('button', { name: 'Check again' }).click();
+    await expect(page.getByTestId('approval-values')).toContainText(BIG);
+    await expect(page.getByTestId('approval-approve-btn')).toBeEnabled();
+  });
+});
+
+test.describe('line endings', () => {
+  test('a changed line ending is visible in the diff', async ({ page }) => {
+    await open(page, { history: [{ role: 'user', content: 'Go' }], pending: approval({
+      parameters: { path: 'a.sh', content: 'echo 1\r\n' }, diff: '--- a/a.sh\n+++ b/a.sh\n@@ -1 +1 @@\n-echo 1\n+echo 1\r\n',
+    }) });
+    await openSaved(page);
+    await expect(page.getByTestId('diff-viewer')).toContainText('+echo 1CR');
+    await expect(page.getByTestId('diff-viewer')).not.toContainText('-echo 1CR');
+    await expect(page.getByTestId('approval-card')).toContainText('Windows line endings');
+  });
+
+  for (const [kind, before, after] of [
+    ['Windows', 'one\r\ntwo\r\nthree\r\n', 'one\r\nTWO\r\nnew\r\nthree\r\n'],
+    ['mixed', 'one\r\ntwo\nthree\r\n', 'one\r\nTWO\r\nnew\r\nthree\r\n'],
+    ['Unix', 'one\ntwo\nthree\n', 'one\nTWO\nnew\nthree\n'],
+  ] as const) {
+    test(`${kind} line endings are kept when the content is edited`, async ({ page }) => {
+      await open(page);
+      const stream = await controlStream(page);
+      await askFor(page, stream, approval({ parameters: { path: 'a.txt', content: before, mode: 'write' }, diff: '+x' }));
+      await page.getByTestId('approval-modify-btn').click();
+      await page.getByRole('textbox', { name: 'New Content' }).fill('one\nTWO\nnew\nthree\n');
+      await page.getByTestId('approval-submit-modify-btn').click();
+      await expect.poll(async () => (await stream.decisions()).at(-1)).toEqual({
+        actionId: 'act_1', decision: 'modify', modifiedParams: { path: 'a.txt', content: after, mode: 'write' },
+      });
+    });
+  }
+});
+
+test.describe('when neither the answer nor the check gets through', () => {
+  /** Sends an approval that fails, while asking for the open request fails too. */
+  async function loseBoth(page: Page, how: 'refused' | 'dropped') {
+    await open(page);
+    const stream = await controlStream(page);
+    await page.addInitScript(() => {
+      const before = window.fetch;
+      window.fetch = (input, init) => String(input).endsWith('/chat/approval') && (window as unknown as { refuse?: boolean }).refuse
+        ? Promise.reject(new TypeError('Failed to fetch')) : before(input, init);
+    });
+    await page.goto('/chat');
+    await send(page, 'Do it', true);
+    await stream.feed(sse('action_call', { actionId: 'c1', tool: 'edit_workspace_file', args: { path: 'first.md' }, tier: 2 }));
+    await stream.feed(sse('approval_required', edit('act_1', 'first.md')));
+    await stream.end('interrupted');
+    await failLookups(page);
+    await page.evaluate((refuse) => Object.assign(window, { refuse }), how === 'refused');
+    await page.getByTestId('approval-approve-btn').click();
+    if (how === 'dropped') await stream.drop();
+    await expect(page.getByTestId('chat-error-banner')).toBeVisible();
+    await expect(page.getByTestId('approval-target')).toHaveText('first.md');
+    await expect(page.getByTestId('approval-card')).toContainText('Result unknown');
+    await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Result unknown');
+    await expect(page.getByTestId('approval-approve-btn')).toHaveCount(0);
+    return stream;
+  }
+
+  for (const how of ['refused', 'dropped'] as const) {
+    test(`the request stays and can be checked again (${how})`, async ({ page }) => {
+      await loseBoth(page, how);
+      // A check that fails changes nothing.
+      const check = page.getByRole('button', { name: 'Check again' });
+      await check.click();
+      await expect(check).toBeEnabled();
+      await answerLookups(page, JSON.stringify(edit('act_1', 'first.md')));
+      await check.click();
+      await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Waiting for approval');
+      await expect(page.getByTestId('approval-approve-btn')).toBeDisabled();
+      await expect(page.getByTestId('approval-approve-btn')).toBeEnabled();
+      await expect(page.getByTestId('chat-error-banner')).toHaveCount(0);
+    });
+  }
+
+  test('a request that is no longer open goes away with an explanation', async ({ page }) => {
+    await loseBoth(page, 'refused');
+    await answerLookups(page, 'null');
+    await page.getByRole('button', { name: 'Check again' }).click();
+    await expect(page.getByTestId('approval-card')).toHaveCount(0);
+    await expect(page.getByTestId('chat-error-banner')).toContainText('no longer open');
+    await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Result unknown');
+  });
+
+  test('a newer request takes its place', async ({ page }) => {
+    await loseBoth(page, 'dropped');
+    await answerLookups(page, JSON.stringify(edit('act_2', 'second.md')));
+    await page.getByRole('button', { name: 'Check again' }).click();
+    await expect(page.getByTestId('approval-target')).toHaveText('second.md');
+    await expect(page.getByTestId('approval-next')).toBeVisible();
+    await expect(page.getByTestId('approval-approve-btn')).toBeEnabled();
+  });
+
+  test('opening a chat says when open requests could not be checked', async ({ page }) => {
+    await open(page, { history: [{ role: 'user', content: 'Go' }] });
+    await failLookups(page);
+    await openSaved(page);
+    await expect(page.getByTestId('chat-error-banner')).toContainText('approval');
+  });
+});
+
+for (const [width, height] of [[450, 300], [640, 360]]) {
+  test(`nothing covers the name of the tool next to an error message at ${width}x${height}`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await open(page, { history: [{ role: 'user', content: 'Go' }], pending: approval() });
+    await page.route('**/chat/approval', (r) => r.fulfill({ status: 500, json: { detail: 'The server could not take the answer.' } }));
+    await page.goto('/chat');
+    await page.locator('header button').first().click();
+    await page.getByTestId('conversation-item-1').last().click();
+    await expect(page.getByTestId('approval-approve-btn')).toBeEnabled();
+    await page.getByTestId('approval-approve-btn').click();
+    await expect(page.getByTestId('chat-error-banner')).toContainText('could not take the answer');
+    await expect(page.getByTestId('approval-approve-btn')).toBeEnabled();
+    await expectClickable(page, page.getByTestId('approval-card').getByText('edit_workspace_file'));
+    await expectClickable(page, page.getByTestId('approval-approve-btn'));
+    await expectClickable(page, page.getByRole('button', { name: 'More below' }));
+  });
+}

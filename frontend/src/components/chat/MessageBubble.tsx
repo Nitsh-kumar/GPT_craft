@@ -1,5 +1,5 @@
 import React, { memo, useState } from 'react';
-import { Message, CraftMode } from '../../types';
+import { ApprovalAnswer, Message, CraftMode } from '../../types';
 import { cn } from '../../utils/cn';
 import { Copy, Check, Sparkles, Compass, Code2, Lightbulb, Bot } from 'lucide-react';
 import { ApprovalCard } from './ApprovalCard';
@@ -13,9 +13,11 @@ interface MessageBubbleProps {
   isStreaming?: boolean;
   /** Something is being sent or received, so a decision could not be sent now. */
   isBusy?: boolean;
+  /** The approval follows another one in the same turn. */
+  isNextRequest?: boolean;
   onApprovalDecision?: (
     actionId: string,
-    decision: 'approve' | 'modify' | 'reject',
+    decision: ApprovalAnswer,
     modifiedParams?: Record<string, unknown>,
     feedback?: string
   ) => void;
@@ -49,6 +51,7 @@ export const MessageBubble = memo(function MessageBubble({
   modeName = 'standard',
   isStreaming = false,
   isBusy = false,
+  isNextRequest = false,
   onApprovalDecision,
 }: MessageBubbleProps) {
   const isUser = message.role === 'user';
@@ -138,7 +141,7 @@ export const MessageBubble = memo(function MessageBubble({
           thoughts={message.thoughts}
           actions={message.actions}
           isStreaming={isStreaming}
-          awaitingApproval={hasApproval}
+          awaitingApproval={hasApproval && !message.approvalRequired?.answerUnknown}
           defaultExpanded={isStreaming}
           className="mb-3"
         />
@@ -148,10 +151,16 @@ export const MessageBubble = memo(function MessageBubble({
       {message.approvalRequired && (
         <ApprovalCard
           // A new card per action: nothing typed for one may be sent for another.
-          key={message.approvalRequired.actionId}
+          // It also starts anew when what it shows or offers has changed.
+          key={[
+            message.approvalRequired.actionId,
+            Boolean(message.approvalRequired.answerUnknown),
+            Boolean(message.approvalRequired.exactText),
+          ].join()}
           approval={message.approvalRequired}
           onDecision={onApprovalDecision || (() => {})}
           disabled={isBusy}
+          isNext={isNextRequest}
         />
       )}
 

@@ -1,6 +1,8 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
-import { CraftMode, Message, Model, ConversationResponse } from '../types';
+import { ApprovalAnswer, ApprovalRequiredEnvelope, CraftMode, Message, Model, ConversationResponse } from '../types';
 import { markUnfinishedUnknown } from '../components/chat/actionList';
+import { lookUpApproval } from '../components/chat/approvalLookup';
+import { mayBeRounded } from '../components/chat/exactNumbers';
 import { chatService } from '../services/chatService';
 import {
   appendMessageChunk,
@@ -9,6 +11,16 @@ import {
   markMessageComplete,
   markMessageInterrupted,
 } from '../utils/chatReducers';
+
+/** Numbers in a stream may have been rounded; the server can give them exactly. */
+async function exactApproval(asked: ApprovalRequiredEnvelope | undefined, conversationId: string | null) {
+  if (!asked || !conversationId || !mayBeRounded(asked.parameters)) return undefined;
+  const found = await lookUpApproval(conversationId).catch(() => null);
+  return found?.actionId === asked.actionId ? found : undefined;
+}
+
+const withApproval = (msg: Message, approval?: ApprovalRequiredEnvelope): Message =>
+  approval ? { ...msg, approvalRequired: approval } : msg;
 
 export const useChat = () => {
   const [messages, setMessages] = useState<Message[]>([]);
@@ -79,8 +91,9 @@ export const useChat = () => {
         modeUsed: msg.mode_used || undefined,
         status: 'complete' as const,
       }));
+      let checkFailed = false;
       try {
-        const pending = await chatService.getPendingApproval(id);
+        const pending = await lookUpApproval(id);
         if (pending) {
           mapped.push({
             id: 'approval-' + pending.actionId,
@@ -93,8 +106,12 @@ export const useChat = () => {
         }
       } catch (e) {
         console.warn('Failed to load pending approval', e);
+        checkFailed = true;
       }
-      if (selectionRef.current === selection) setMessages(mapped);
+      if (selectionRef.current === selection) {
+        setMessages(mapped);
+        if (checkFailed) setError('Could not check whether an approval is waiting in this chat. Open it again to retry.');
+      }
     } catch (err) {
       console.error('Failed to load history', err);
       if (selectionRef.current === selection) {
@@ -156,6 +173,7 @@ export const useChat = () => {
 
     try {
       const history = [...messages, newUserMessage];
+      let asked: ApprovalRequiredEnvelope | undefined;
 
       const result = await chatService.streamMessage(
         currentConversationId,
@@ -171,6 +189,7 @@ export const useChat = () => {
         activeMode,
         (event) => {
           if (controller.signal.aborted) return;
+          if (event.type === 'approval_required') asked = event;
           setMessages((prev) =>
             prev.map((msg) => (msg.id === assistantMessageId ? applyAgentSseEvent(msg, event) : msg))
           );
@@ -183,9 +202,11 @@ export const useChat = () => {
       );
 
       if (controller.signal.aborted) return;
+      const exact = await exactApproval(asked, result.conversationId || currentConversationId);
+      if (controller.signal.aborted) return;
       setMessages((prev) =>
         prev.map((msg) => {
-          if (msg.id === assistantMessageId) return markMessageComplete(msg, result);
+          if (msg.id === assistantMessageId) return withApproval(markMessageComplete(msg, result), exact);
           // The server withdraws an open approval when a new message is accepted.
           return msg.approvalRequired ? { ...msg, approvalRequired: undefined } : msg;
         })
@@ -221,13 +242,43 @@ export const useChat = () => {
     }
   }, []);
 
+  /** After a lost answer: is the request still open? */
+  const checkApproval = useCallback(async (actionId: string) => {
+    if (abortControllerRef.current) return;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setIsGenerating(true);
+    try {
+      if (!currentConversationId) throw new Error('This chat has no number yet.');
+      const open = await lookUpApproval(currentConversationId);
+      if (controller.signal.aborted) return;
+      setMessages((prev) =>
+        prev.map((msg) => {
+          if (msg.approvalRequired?.actionId !== actionId) return msg;
+          return markUnfinishedUnknown({ ...msg, approvalRequired: open ?? undefined });
+        })
+      );
+      setError(open ? null : 'The request is no longer open, and its result is unknown. Open the chat again to see what happened.');
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      console.warn('Failed to check approval', err);
+      setError('Could not check the request. Try again, or open the chat again from the list.');
+    } finally {
+      if (abortControllerRef.current === controller) {
+        setIsGenerating(false);
+        abortControllerRef.current = null;
+      }
+    }
+  }, [currentConversationId]);
+
   const handleApprovalDecision = useCallback(
     async (
       actionId: string,
-      decision: 'approve' | 'modify' | 'reject',
+      decision: ApprovalAnswer,
       modifiedParams?: Record<string, unknown>,
       feedback?: string
     ) => {
+      if (decision === 'check') return checkApproval(actionId);
       if (abortControllerRef.current) return;
 
       const targetMessage = messagesRef.current.find(
@@ -241,6 +292,7 @@ export const useChat = () => {
       const controller = new AbortController();
       abortControllerRef.current = controller;
       let streamStarted = false;
+      let asked: ApprovalRequiredEnvelope | undefined;
 
       try {
         const result = await chatService.submitApproval(
@@ -256,6 +308,7 @@ export const useChat = () => {
           },
           (event) => {
             if (controller.signal.aborted || !targetMessageId) return;
+            if (event.type === 'approval_required') asked = event;
             const defaultActionTier =
               pendingApproval && 'actionId' in event && event.actionId === pendingApproval.actionId
                 ? pendingApproval.tier
@@ -283,23 +336,32 @@ export const useChat = () => {
           }
         );
 
+        const exact = await exactApproval(asked, result.conversationId || currentConversationId);
         if (controller.signal.aborted || !targetMessageId) return;
         setMessages((prev) =>
-          prev.map((msg) => (msg.id === targetMessageId ? markMessageComplete(msg, result) : msg))
+          prev.map((msg) => (msg.id === targetMessageId ? withApproval(markMessageComplete(msg, result), exact) : msg))
         );
       } catch (err: unknown) {
         if (controller.signal.aborted) return;
         // After the stream has started, only a different, newer request can be open.
-        const pending = currentConversationId && pendingApproval
-          ? await chatService.getPendingApproval(currentConversationId)
-          : null;
+        let pending: ApprovalRequiredEnvelope | null = null;
+        let checkFailed = !currentConversationId;
+        if (currentConversationId && pendingApproval) {
+          try {
+            pending = await lookUpApproval(currentConversationId);
+          } catch {
+            checkFailed = true;
+          }
+        }
         if (controller.signal.aborted) return;
         if (targetMessageId) {
           setMessages((prev) =>
             prev.map((msg) => {
               if (msg.id !== targetMessageId) return msg;
-              const newer = [msg.approvalRequired, pending].find((a) => a && a.actionId !== actionId);
-              const open = newer ?? (!streamStarted && pending ? pending : undefined);
+              const newer = [pending, msg.approvalRequired].find((a) => a && a.actionId !== actionId);
+              // Without an answer from the server the request may still be open, so it stays.
+              const unknown = checkFailed && pendingApproval ? { ...pendingApproval, answerUnknown: true } : undefined;
+              const open = newer ?? unknown ?? (!streamStarted && pending ? pending : undefined);
               return markUnfinishedUnknown(markMessageInterrupted({ ...msg, approvalRequired: open }));
             })
           );
@@ -316,7 +378,7 @@ export const useChat = () => {
         }
       }
     },
-    [currentConversationId]
+    [currentConversationId, checkApproval]
   );
 
   const clearChat = useCallback(() => {

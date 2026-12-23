@@ -1,10 +1,9 @@
-import React, { useState } from 'react';
+import React, { memo, useState } from 'react';
 import { Message, CraftMode } from '../../types';
 import { cn } from '../../utils/cn';
-import { Copy, Check, Terminal, Sparkles, Compass, Code2, Lightbulb, Bot } from 'lucide-react';
-import Markdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { Copy, Check, Sparkles, Compass, Code2, Lightbulb, Bot } from 'lucide-react';
 import { ApprovalCard } from './ApprovalCard';
+import { SafeMarkdown } from './SafeMarkdown';
 import { TelemetryDrawer } from './TelemetryDrawer';
 
 interface MessageBubbleProps {
@@ -41,13 +40,14 @@ const getModeMeta = (mode?: CraftMode) => {
   }
 };
 
-export const MessageBubble = ({
+// While a reply streams, only its own message changes; the others keep their last render.
+export const MessageBubble = memo(function MessageBubble({
   message,
   modelName = 'GPTCraft Engine',
   modeName = 'standard',
   isStreaming = false,
   onApprovalDecision,
-}: MessageBubbleProps) => {
+}: MessageBubbleProps) {
   const isUser = message.role === 'user';
   const [copied, setCopied] = useState(false);
 
@@ -71,9 +71,7 @@ export const MessageBubble = ({
           </time>
         </div>
         <div className="max-w-[85%] rounded-2xl rounded-tr-sm border border-line-strong bg-raised px-4 py-3 text-[0.95rem] leading-relaxed text-ink shadow-lift sm:max-w-[75%]">
-          <div className="prose-craft">
-            <Markdown remarkPlugins={[remarkGfm]}>{message.content}</Markdown>
-          </div>
+          <SafeMarkdown text={message.content} />
         </div>
       </div>
     );
@@ -155,29 +153,8 @@ export const MessageBubble = ({
       )}
       {/* Structured Content Stream */}
       <div className="min-w-0 flex-1">
-        <div className="prose-craft">
-          <Markdown
-            remarkPlugins={[remarkGfm]}
-            components={{
-              pre: ({ children, ...props }) => (
-                <div className="relative group/code my-3 overflow-hidden rounded-xl border border-line bg-sunken">
-                  <div className="flex items-center justify-between border-b border-line bg-raised/50 px-3 py-1.5 text-[11px] font-mono text-ink-3">
-                    <span className="flex items-center gap-1.5">
-                      <Terminal size={12} className="text-accent" />
-                      Code Snippet
-                    </span>
-                  </div>
-                  <pre {...props} className="p-3.5 overflow-x-auto text-[0.84rem] font-mono">
-                    {children}
-                  </pre>
-                </div>
-              ),
-            }}
-          >
-            {message.content}
-          </Markdown>
-        </div>
+        <SafeMarkdown text={message.content} reply />
       </div>
     </div>
   );
-};
+});

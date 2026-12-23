@@ -1,0 +1,499 @@
+import { test, expect, type Locator, type Page } from '@playwright/test';
+
+// Offline checks for defects seen in the chat screen. Every API answer is mocked.
+type Theme = 'light' | 'dark';
+type History = Array<{ role: 'user' | 'assistant'; content: string }>;
+
+const DONE = 'event: done\ndata: {"status":"completed","conversationId":"1","modelUsed":"test/model","modeUsed":"agent"}\n\n';
+const sse = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
+/** Records requests that leave the app; none of them reaches the network. */
+async function open(page: Page, options: { theme?: Theme; history?: History; pending?: unknown } = {}) {
+  const outside: string[] = [];
+  await page.addInitScript((theme) => {
+    localStorage.setItem('accessToken', 'offline-test-token');
+    localStorage.setItem('gptcraft-theme', theme);
+  }, options.theme ?? 'light');
+  await page.route((url) => !['127.0.0.1', 'localhost'].includes(url.hostname), (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname !== 'offline.invalid') outside.push(url.href);
+    return route.abort();
+  });
+  await page.route('**/auth/me', (r) => r.fulfill({ json: { id: 1, name: 'Test User', email: 'test@example.com', plan: 'free' } }));
+  await page.route('**/chat/models', (r) => r.fulfill({ json: [
+    { id: 'test/model', name: 'Test model', description: 'Offline', requiredPlan: 'free' },
+    { id: 'test/other', name: 'Other model', description: 'Offline', requiredPlan: 'free' },
+  ] }));
+  await page.route('**/chat/quota', (r) => r.fulfill({ json: { requestsRemaining: 50, tokensRemaining: 50000, totalRequests: 50, totalTokens: 50000 } }));
+  await page.route(/\/memory(\/|$)/, (r) => r.fulfill({ json: { userId: 1, memoryEnabled: true, memories: [], total: 0 } }));
+  await page.route('**/chat/conversations', (r) => r.fulfill({ json: options.history ? [{ id: 1, title: 'Saved chat' }] : [] }));
+  await page.route('**/chat/1/history', (r) => r.fulfill({ json: (options.history ?? []).map((m, i) => ({
+    id: i + 1, created_at: '2026-01-01T00:00:00Z', model_used: 'test/model', mode_used: 'standard', ...m,
+  })) }));
+  await page.route('**/chat/1/approval', (r) => r.fulfill({ contentType: 'application/json', body: JSON.stringify(options.pending ?? null) }));
+  return outside;
+}
+
+async function openSaved(page: Page) {
+  await page.goto('/chat');
+  await page.getByTestId('conversation-item-1').first().click();
+}
+
+/** Replaces the reply stream with one the test feeds piece by piece. */
+async function controlStream(page: Page) {
+  await page.addInitScript(() => {
+    const realFetch = window.fetch.bind(window);
+    const encoder = new TextEncoder();
+    window.fetch = (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!url.includes('/chat/stream')) return realFetch(input, init);
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          Object.assign(window, {
+            feed: (text: string) => controller.enqueue(encoder.encode(text)),
+            finish: () => controller.close(),
+          });
+        },
+      });
+      return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }));
+    };
+  });
+  const feed = (text: string) => page.evaluate((t) => (window as unknown as { feed(v: string): void }).feed(t), text);
+  return {
+    feed,
+    end: async (status: 'completed' | 'interrupted') => {
+      await feed(DONE.replace('completed', status));
+      await page.evaluate(() => (window as unknown as { finish(): void }).finish());
+    },
+    chunk: (content: string) => feed(`data: ${JSON.stringify({ type: 'chunk', content })}\n\n`),
+    start: () => feed('data: {"type":"start","conversation_id":1,"model_used":"test/model","mode_used":"standard"}\n\n'),
+  };
+}
+
+async function send(page: Page, text: string, agent = false) {
+  if (agent) await page.getByTestId('craft-mode-agent').click();
+  await page.getByTestId('chat-input').fill(text);
+  await page.getByTestId('send-button').click();
+}
+
+/** The form is replaced once while its data loads, so wait for the final one. */
+async function openPersonalization(page: Page) {
+  const loaded = Promise.all([page.waitForResponse(/\/memory\/preferences/), page.waitForResponse(/\/memory(\?|$)/)]);
+  await page.getByTestId('personalization-button').first().click();
+  await (await loaded)[1].finished();
+  await expect(page.getByTestId('save-instructions-button')).toBeVisible();
+}
+
+const scroller = (page: Page) => page.getByTestId('message-scroller');
+const distanceFromEnd = (page: Page) => scroller(page).evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+const longText = (n: number) => Array.from({ length: n }, (_, i) => `Paragraph ${i + 1} of the text.`).join('\n\n');
+
+const LONG_PATH = `services/${'deeply-nested-folder/'.repeat(9)}settings.production.yaml`;
+const LONG_DIFF = `--- a/x\n+++ b/x\n@@ -1,1 +1,120 @@\n${Array.from({ length: 120 }, (_, i) => `+line ${i + 1} ${'value '.repeat(i % 30)}`).join('\n')}`;
+const approval = (over: Record<string, unknown> = {}) => ({
+  actionId: 'act_1', tool: 'edit_workspace_file', tier: 2,
+  parameters: { path: LONG_PATH, content: longText(60) },
+  rationale: 'Update the settings so that the service starts with the new values.', diff: LONG_DIFF, ...over,
+});
+
+/** The element and its whole box are inside the message area, and nothing covers it. */
+async function expectFullyShown(page: Page, target: Locator) {
+  await expect.poll(async () => {
+    const box = await target.boundingBox();
+    const area = await scroller(page).boundingBox();
+    if (!box || !area) return 'missing';
+    if (box.y < area.y - 0.5) return `top cut by ${area.y - box.y}`;
+    if (box.y + box.height > area.y + area.height + 0.5) return `bottom cut by ${box.y + box.height - area.y - area.height}`;
+    if (box.x < area.x || box.x + box.width > area.x + area.width) return 'side cut';
+    return 'shown';
+  }).toBe('shown');
+}
+
+test.describe('images in a reply', () => {
+  const forms = [
+    '![Sales chart](https://images.invalid/inline.png?d=1 "title")',
+    '![Reference picture][ref]\n\n[ref]: https://images.invalid/reference.png',
+    '![shortcut]\n\n[shortcut]: https://images.invalid/shortcut.png',
+    '[![Badge](https://images.invalid/badge.svg)](https://images.invalid/page)',
+    '![No protocol](//images.invalid/relative.png)',
+    '![Local address](/auth/image-probe)',
+    '![Inline data](data:image/png;base64,iVBORw0KGgo=)',
+    '| a |\n|---|\n| ![Cell](https://images.invalid/cell.png) |',
+    '<img src="https://images.invalid/raw.png"><picture><source srcset="https://images.invalid/set.png"></picture>',
+    '<style>body{background:url(https://images.invalid/style.png)}</style>',
+    '<div style="background-image:url(https://images.invalid/attr.png)">x</div>',
+    '<link rel="preload" as="image" href="https://images.invalid/preload.png"><iframe src="https://images.invalid/f"></iframe>',
+    '<video poster="https://images.invalid/poster.png" src="https://images.invalid/v.mp4"></video><svg><image href="https://images.invalid/svg.png"/></svg>',
+    'https://images.invalid/preview and [a page](https://images.invalid/article)',
+  ].join('\n\n');
+
+  for (const from of ['saved', 'streamed'] as const) {
+    test(`a ${from} reply shows them as text and requests nothing`, async ({ page }) => {
+      const probes: string[] = [];
+      const outside = await open(page, { history: [{ role: 'user', content: forms }, { role: 'assistant', content: forms }] });
+      page.on('request', (r) => { if (r.url().includes('image-probe')) probes.push(r.url()); });
+      if (from === 'saved') {
+        await openSaved(page);
+      } else {
+        const stream = await controlStream(page);
+        await page.goto('/chat');
+        await send(page, forms);
+        await stream.start();
+        // Split inside addresses, so that half-written Markdown is rendered too.
+        for (let i = 0; i < forms.length; i += 37) await stream.chunk(forms.slice(i, i + 37));
+      }
+      await expect(page.getByText('Sales chart')).toHaveCount(2);
+      await expect(page.getByText('Local address')).toHaveCount(2);
+      const link = page.getByRole('link', { name: /images\.invalid\/inline\.png/ }).first();
+      await expect(link).toHaveAttribute('href', 'https://images.invalid/inline.png?d=1');
+      await expect(link).toHaveAttribute('target', '_blank');
+      await expect(link).toHaveAttribute('rel', /noopener.*noreferrer/);
+      await expect(page.getByText('https://images.invalid/reference.png').first()).toBeVisible();
+      // A picture inside a link must not produce a link inside a link.
+      await expect(page.locator('a a')).toHaveCount(0);
+      await expect(page.locator('.prose-craft').locator('img, picture, source, video, iframe, svg image, style, link')).toHaveCount(0);
+      // Browsers may look up the host of a link before it is chosen.
+      await expect(page.locator('meta[http-equiv="x-dns-prefetch-control"]')).toHaveAttribute('content', 'off');
+      await page.waitForTimeout(300);
+      expect(outside).toEqual([]);
+      expect(probes).toEqual([]);
+    });
+  }
+
+  test('a link opens beside the app, only when chosen', async ({ page, context }) => {
+    await open(page, { history: [{ role: 'assistant', content: '![Plan](https://images.invalid/plan.png)' }] });
+    await context.route('https://images.invalid/**', (r) => r.fulfill({ body: 'opened' }));
+    await openSaved(page);
+    const popup = page.waitForEvent('popup');
+    await page.getByRole('link', { name: /plan\.png/ }).click();
+    expect((await popup).url()).toBe('https://images.invalid/plan.png');
+    expect(new URL(page.url()).pathname).toBe('/chat');
+  });
+});
+
+test('fonts come with the app', async ({ page }) => {
+  const outside = await open(page);
+  const fonts: string[] = [];
+  page.on('response', (r) => { if (/\.woff2/.test(r.url()) && r.ok()) fonts.push(r.url()); });
+  await page.goto('/chat');
+  await expect(page.locator('h1')).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  expect(outside).toEqual([]);
+  for (const name of ['inter', 'outfit', 'jetbrains-mono']) expect(fonts.join()).toContain(name);
+  await page.goto('/');
+  await page.waitForLoadState('load');
+  expect(outside).toEqual([]);
+});
+
+test.describe('approval card', () => {
+  for (const size of [{ width: 900, height: 600 }, { width: 1280, height: 720 }, { width: 390, height: 700 }]) {
+    test(`is fully visible when it opens at ${size.width}x${size.height}`, async ({ page }) => {
+      await page.setViewportSize(size);
+      await open(page);
+      const stream = await controlStream(page);
+      await page.goto('/chat');
+      await send(page, longText(20), true);
+      await stream.feed(sse('thought', { thought: longText(25) }));
+      await stream.feed(sse('action_call', { actionId: 'c1', tool: 'edit_workspace_file', args: { path: LONG_PATH }, tier: 2 }));
+      await stream.feed(sse('approval_required', approval({ rationale: 'Because. '.repeat(150) })));
+      const card = page.getByTestId('approval-card');
+      await expectFullyShown(page, card);
+      await stream.end('interrupted');
+      for (const id of ['approval-reject-btn', 'approval-modify-btn', 'approval-approve-btn']) {
+        await expectFullyShown(page, page.getByTestId(id));
+      }
+      await page.getByTestId('diff-viewer').getByText('+line 120', { exact: false }).scrollIntoViewIfNeeded();
+      await expectFullyShown(page, page.getByTestId('approval-approve-btn'));
+      await page.getByTestId('approval-modify-btn').click();
+      await expectFullyShown(page, card);
+      await expectFullyShown(page, page.getByTestId('approval-submit-modify-btn'));
+      // On a phone the wrapped path can be taller than the space for it.
+      await expect(card.getByRole('textbox').first()).toBeInViewport({ ratio: size.width < 500 ? 0.5 : 1 });
+      await page.getByRole('button', { name: 'Cancel' }).click();
+      await page.getByTestId('approval-reject-btn').click();
+      await expectFullyShown(page, card);
+      await expectFullyShown(page, page.getByTestId('approval-confirm-reject-btn'));
+      await expect(card.getByRole('textbox')).toBeInViewport({ ratio: 1 });
+    });
+  }
+
+  test('is fully visible after reopening a chat and after the window shrinks', async ({ page }) => {
+    await open(page, { history: [{ role: 'user', content: longText(40) }], pending: approval() });
+    await openSaved(page);
+    await expectFullyShown(page, page.getByTestId('approval-card'));
+    await page.setViewportSize({ width: 900, height: 600 });
+    await expectFullyShown(page, page.getByTestId('approval-card'));
+  });
+
+  test('shows the end of a long file name', async ({ page }) => {
+    await page.setViewportSize({ width: 900, height: 600 });
+    await open(page, { history: [{ role: 'user', content: 'Edit' }], pending: approval() });
+    await openSaved(page);
+    const target = page.getByTestId('approval-target');
+    await expect(target).toHaveText(LONG_PATH);
+    const cut = await target.evaluate((el) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const last = [...range.getClientRects()].at(-1)!;
+      for (let box: Element | null = el; box && box !== document.body; box = box.parentElement) {
+        const style = getComputedStyle(box);
+        const area = box.getBoundingClientRect();
+        if (style.overflowX !== 'visible' && box.scrollWidth > box.clientWidth + 1) return 'right';
+        if (style.overflowX !== 'visible' && last.right > area.right + 1) return 'right';
+        if (style.overflowY !== 'visible' && last.bottom > area.bottom + 1) return 'bottom';
+      }
+      return 'none';
+    });
+    expect(cut).toBe('none');
+  });
+
+  for (const correlated of [true, false]) {
+    test(`leaves one finished entry after approval (${correlated ? 'with' : 'without'} the original call id)`, async ({ page }) => {
+      await open(page);
+      await page.route('**/chat/stream', (r) => r.fulfill({ contentType: 'text/event-stream', body:
+        sse('action_call', { actionId: 'call_1', tool: 'edit_workspace_file', args: { path: 'notes.md' }, tier: 2 }) +
+        sse('approval_required', approval()) + DONE.replace('completed', 'interrupted') }));
+      await page.route('**/chat/approval', (r) => r.fulfill({ contentType: 'text/event-stream', body:
+        sse('action_result', { actionId: 'act_1', tool: 'edit_workspace_file', output: 'Updated notes.md', status: 'completed', ...(correlated ? { toolCallId: 'call_1' } : {}) }) +
+        sse('token', { token: 'The edit is done.' }) + DONE }));
+      await page.goto('/chat');
+      await send(page, 'Edit the notes', true);
+      await page.getByTestId('approval-approve-btn').click();
+      await expect(page.getByText('The edit is done.')).toBeVisible();
+      await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Completed');
+      await expect(page.getByTestId('telemetry-actions-count')).toHaveText('1 tool call');
+      if (await page.getByTestId('telemetry-drawer-toggle').getAttribute('aria-expanded') === 'false') {
+        await page.getByTestId('telemetry-drawer-toggle').click();
+      }
+      const entry = page.getByTestId('action-telemetry-item-edit_workspace_file');
+      await expect(entry).toHaveCount(1);
+      await expect(entry).toContainText('notes.md');
+      await expect(entry).toContainText('Updated notes.md');
+      await expect(page.getByText('Running...')).toHaveCount(0);
+    });
+  }
+});
+
+test.describe('input method', () => {
+  for (const key of [{ isComposing: true, keyCode: 13 }, { isComposing: false, keyCode: 229 }]) {
+    test(`Enter while composing does not send (${JSON.stringify(key)})`, async ({ page }) => {
+      await open(page);
+      let sent = 0;
+      await page.route('**/chat/stream', (r) => { sent += 1; return r.abort(); });
+      await page.goto('/chat');
+      const input = page.getByTestId('chat-input');
+      await input.fill('にほんご');
+      const prevented = await input.evaluate((el, init) => !el.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init } as KeyboardEventInit)), key);
+      expect(prevented).toBe(false);
+      await expect(input).toHaveValue('にほんご');
+      expect(sent).toBe(0);
+      await input.press('Enter');
+      await expect.poll(() => sent).toBe(1);
+    });
+  }
+});
+
+test.describe('scrolling', () => {
+  test('follows a growing reply, and stays put after the reader scrolls up', async ({ page }) => {
+    await open(page);
+    const stream = await controlStream(page);
+    await page.goto('/chat');
+    await send(page, 'Tell me a lot');
+    await stream.start();
+    for (let i = 0; i < 12; i += 1) await stream.chunk(`${longText(5)}\n\n`);
+    await expect.poll(() => scroller(page).evaluate((el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(500);
+    await expect.poll(() => distanceFromEnd(page)).toBeLessThan(2);
+
+    await scroller(page).hover();
+    await page.mouse.wheel(0, -30);
+    await expect.poll(() => distanceFromEnd(page)).toBeGreaterThan(20);
+    const place = await scroller(page).evaluate((el) => el.scrollTop);
+    for (let i = 0; i < 5; i += 1) await stream.chunk(`${longText(5)}\n\n`);
+    await expect.poll(() => distanceFromEnd(page)).toBeGreaterThan(300);
+    expect(Math.abs(await scroller(page).evaluate((el) => el.scrollTop) - place)).toBeLessThan(2);
+
+    await page.mouse.wheel(0, 100000);
+    await expect.poll(() => distanceFromEnd(page)).toBeLessThan(2);
+    for (let i = 0; i < 5; i += 1) await stream.chunk(`${longText(5)}\n\n`);
+    await expect.poll(() => distanceFromEnd(page)).toBeLessThan(2);
+  });
+
+  test('the start screen opens at its top', async ({ page }) => {
+    await page.setViewportSize({ width: 900, height: 600 });
+    await open(page, { history: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: longText(80) }] });
+    await page.goto('/chat');
+    await expect(page.locator('h1')).toBeInViewport();
+    await openSaved(page);
+    await expect(page.getByText('Paragraph 80 of the text.')).toBeVisible();
+    await page.getByTestId('new-conversation-button').first().click();
+    await expect(page.locator('h1')).toBeInViewport();
+    await page.waitForTimeout(200);
+    expect(await scroller(page).evaluate((el) => el.scrollTop)).toBe(0);
+  });
+
+  test('opens a saved chat at its newest message', async ({ page }) => {
+    await open(page, { history: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: longText(80) }] });
+    await openSaved(page);
+    await expect(page.getByText('Paragraph 80 of the text.')).toBeVisible();
+    await expect.poll(() => distanceFromEnd(page)).toBeLessThan(2);
+  });
+});
+
+test('messages that did not change are not rendered again while a reply streams', async ({ page }) => {
+  // Each message formats its time once per render, so counting that call counts renders.
+  await page.addInitScript(() => {
+    const original = Date.prototype.toLocaleTimeString;
+    Object.assign(window, { renders: 0 });
+    Date.prototype.toLocaleTimeString = function (...args: Parameters<typeof original>) {
+      if (this.getUTCFullYear() === 2026 && this.getUTCMonth() === 0) (window as unknown as { renders: number }).renders += 1;
+      return original.apply(this, args);
+    };
+  });
+  await open(page, { history: Array.from({ length: 200 }, (_, i) => ({ role: i % 2 ? 'assistant' as const : 'user' as const, content: `Saved message ${i + 1}` })) });
+  const stream = await controlStream(page);
+  await openSaved(page);
+  await expect(page.getByText('Saved message 200')).toBeVisible();
+  const renders = () => page.evaluate(() => (window as unknown as { renders: number }).renders);
+  expect(await renders()).toBeGreaterThanOrEqual(200);
+  await send(page, 'One more');
+  await stream.start();
+  await stream.chunk('Start.');
+  await expect(page.getByText('Start.')).toBeVisible();
+  const before = await renders();
+  for (let i = 0; i < 20; i += 1) await stream.chunk(` part ${i}`);
+  await expect(page.getByText('part 19')).toBeVisible();
+  expect(await renders() - before).toBe(0);
+});
+
+/** Contrast of every piece of text inside enabled buttons, on its real (blended) background. */
+async function lowContrast(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    type Rgba = [number, number, number, number];
+    const pen = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!;
+    const parse = (color: string): Rgba => {
+      pen.clearRect(0, 0, 1, 1);
+      pen.fillStyle = color;
+      pen.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = pen.getImageData(0, 0, 1, 1).data;
+      return [r, g, b, a / 255];
+    };
+    const over = (top: Rgba, base: Rgba): Rgba => [0, 1, 2].map((i) => top[i] * top[3] + base[i] * (1 - top[3])).concat(1) as Rgba;
+    const light = (c: Rgba) => [0.2126, 0.7152, 0.0722].reduce((sum, k, i) => {
+      const v = c[i] / 255;
+      return sum + k * (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    }, 0);
+    const problems = new Set<string>();
+    for (const button of document.querySelectorAll('button:not(:disabled), a')) {
+      if (!button.getClientRects().length) continue;
+      const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const holder = node.parentElement!;
+        if (!node.textContent?.trim() || !holder.getClientRects().length) continue;
+        const layers: Rgba[] = [];
+        for (let el: Element | null = holder; el; el = el.parentElement) layers.unshift(parse(getComputedStyle(el).backgroundColor));
+        const back = layers.reduce((base, layer) => over(layer, base), [255, 255, 255, 1] as Rgba);
+        const text = over(parse(getComputedStyle(holder).color), back);
+        const [hi, lo] = [light(text), light(back)].sort((a, b) => b - a);
+        const ratio = (hi + 0.05) / (lo + 0.05);
+        if (ratio < 4.5) problems.add(`${node.textContent.trim().slice(0, 30)}: ${ratio.toFixed(2)}`);
+      }
+    }
+    return [...problems];
+  });
+}
+
+async function lowContrastWithHover(page: Page, scope: Locator): Promise<string[]> {
+  const found = await lowContrast(page);
+  for (const button of await scope.locator('button:enabled:visible').all()) {
+    await button.hover();
+    found.push(...(await lowContrast(page)).map((p) => `hover ${p}`));
+  }
+  return [...new Set(found)];
+}
+
+for (const theme of ['light', 'dark'] as const) {
+  test.describe(`${theme} theme`, () => {
+    test.use({ contextOptions: { reducedMotion: 'reduce' } });
+
+    test('text on buttons has a contrast of at least 4.5:1', async ({ page }) => {
+      test.setTimeout(120000);
+      await open(page, { theme });
+      const stream = await controlStream(page);
+      await page.goto('/chat');
+      const main = page.locator('main');
+      await expect(page.getByTestId('starter-card-agent')).toBeVisible();
+      expect(await lowContrastWithHover(page, main)).toEqual([]);
+      await page.getByTestId('model-selector-button').click();
+      expect(await lowContrastWithHover(page, page.getByRole('listbox'))).toEqual([]);
+      await page.keyboard.press('Escape');
+      await openPersonalization(page);
+      expect(await lowContrastWithHover(page, page.getByRole('dialog'))).toEqual([]);
+      await page.getByTestId('tab-memories').click();
+      await page.getByTestId('new-memory-input').fill('A fact');
+      expect(await lowContrastWithHover(page, page.getByRole('dialog'))).toEqual([]);
+      await page.getByRole('button', { name: 'Close dialog' }).click();
+
+      await send(page, 'Edit', true);
+      await stream.feed(sse('thought', { thought: 'Look first' }));
+      await stream.feed(sse('action_call', { actionId: 'r1', tool: 'read_workspace_file', args: { path: 'a.md' }, tier: 1 }));
+      await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Running');
+      expect(await lowContrast(page)).toEqual([]);
+      await stream.feed(sse('action_result', { actionId: 'r1', tool: 'read_workspace_file', output: 'Error: missing', durationMs: 1200 }));
+      await stream.feed(sse('approval_required', approval()));
+      await stream.end('interrupted');
+      await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Failed');
+      expect(await lowContrastWithHover(page, main)).toEqual([]);
+      await page.getByTestId('approval-modify-btn').click();
+      expect(await lowContrastWithHover(page, page.getByTestId('approval-card'))).toEqual([]);
+      await page.getByRole('button', { name: 'Cancel' }).click();
+      await page.getByTestId('approval-reject-btn').click();
+      expect(await lowContrastWithHover(page, page.getByTestId('approval-card'))).toEqual([]);
+    });
+
+    test('keyboard focus is visible on every control', async ({ page }) => {
+      await open(page, { theme, history: [{ role: 'user', content: 'Edit' }, { role: 'assistant', content: 'See [a page](https://images.invalid/a).' }], pending: approval() });
+      await openSaved(page);
+      await expect(page.getByTestId('approval-card')).toBeVisible();
+      const hidden: string[] = [];
+      let seen = 0;
+      const check = async (scope: string) => {
+        for (const control of await page.locator(scope).locator('button:enabled:visible, a:visible, input:visible, textarea:visible, select:visible, [tabindex="0"]:visible').all()) {
+          await page.keyboard.press('Shift'); // Keeps the browser in keyboard mode.
+          await control.focus();
+          seen += 1;
+          const problem = await control.evaluate((el) => {
+            const name = el.getAttribute('data-testid') || el.getAttribute('aria-label') || el.textContent?.trim().slice(0, 30) || el.tagName;
+            const ring = [el, el.closest('[data-focus-ring]')].find((e) => {
+              if (!e) return false;
+              const s = getComputedStyle(e);
+              return s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) >= 2;
+            });
+            if (!ring) return `${name}: no outline`;
+            const style = getComputedStyle(ring);
+            const reach = parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth);
+            const box = ring.getBoundingClientRect();
+            for (let p = ring.parentElement; p && p !== document.body; p = p.parentElement) {
+              if (getComputedStyle(p).overflow === 'visible') continue;
+              const area = p.getBoundingClientRect();
+              // A control larger than its scroll area may lose one side, not more.
+              const cut = [area.top - box.top, area.left - box.left, box.right - area.right, box.bottom - area.bottom].filter((v) => v + reach > 0.5);
+              if (cut.length > 1) return `${name}: outline cut off`;
+            }
+            return null;
+          });
+          if (problem) hidden.push(problem);
+        }
+      };
+      await check('main');
+      await page.getByTestId('approval-modify-btn').click();
+      await check('[data-testid="approval-card"]');
+      await openPersonalization(page);
+      await check('[role="dialog"]');
+      await page.getByTestId('tab-memories').click();
+      await check('[role="dialog"]');
+      expect(seen).toBeGreaterThan(25);
+      expect([...new Set(hidden)]).toEqual([]);
+    });
+  });
+}

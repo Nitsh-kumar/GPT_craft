@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ChevronDown,
   Terminal,
@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { AgentActionTelemetry } from '../../types';
 import { cn } from '../../utils/cn';
+import { joinApprovedResults } from './actionList';
 import {
   formatLatency,
   getToolTierMeta,
@@ -28,9 +29,11 @@ export interface TelemetryDrawerProps {
   className?: string;
 }
 
+const NO_ACTIONS: AgentActionTelemetry[] = [];
+
 export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
   thoughts = [],
-  actions = [],
+  actions: reportedActions = NO_ACTIONS,
   isStreaming = false,
   defaultExpanded = false,
   className,
@@ -38,6 +41,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
   const [isExpanded, setIsExpanded] = useState(defaultExpanded);
   const [copiedActionId, setCopiedActionId] = useState<string | null>(null);
 
+  const actions = useMemo(() => joinApprovedResults(reportedActions), [reportedActions]);
   const totalActions = actions.length;
   const totalThoughts = thoughts.length;
 
@@ -80,7 +84,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
         data-testid="telemetry-drawer-toggle"
         aria-expanded={isExpanded}
         onClick={() => setIsExpanded((prev) => !prev)}
-        className="flex w-full items-center justify-between gap-3 bg-sunken/40 px-3.5 py-2.5 text-left transition-colors hover:bg-sunken/70"
+        className="flex w-full items-center justify-between gap-3 bg-sunken/40 px-3.5 py-2.5 text-left -outline-offset-2 transition-colors hover:bg-sunken/70"
       >
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           {/* Status Indicator */}
@@ -280,7 +284,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
                             Parameters
                           </span>
                           <div className="rounded border border-line bg-sunken/70 p-2 font-mono text-ink-2 overflow-x-auto max-h-32">
-                            <pre className="whitespace-pre-wrap">
+                            <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">
                               {JSON.stringify(action.args, null, 2)}
                             </pre>
                           </div>
@@ -322,7 +326,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
                                 : 'border-line text-ink-2'
                             )}
                           >
-                            <pre className="whitespace-pre-wrap">{action.output}</pre>
+                            <pre className="whitespace-pre-wrap [overflow-wrap:anywhere]">{action.output}</pre>
                           </div>
                         </div>
                       )}

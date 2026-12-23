@@ -87,6 +87,9 @@ export const ChatInput = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // Enter also confirms a word in Japanese, Chinese and Korean input methods.
+    // Some browsers mark that key press only with the code 229.
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();
@@ -114,8 +117,9 @@ export const ChatInput = ({
     <div className="w-full bg-canvas px-4 pt-2 pb-4 sm:px-8">
       <div className="mx-auto max-w-3xl">
         <div
+          data-focus-ring
           className={cn(
-            'w-full rounded-2xl border border-line-strong bg-raised shadow-lift transition-[border-color,box-shadow] duration-200',
+            'w-full outline-accent has-[textarea:focus-visible]:outline-2 rounded-2xl border border-line-strong bg-raised shadow-lift transition-[border-color,box-shadow] duration-200',
             !disabled && 'focus-within:border-ember focus-within:shadow-float',
             disabled && 'cursor-not-allowed opacity-60'
           )}
@@ -217,8 +221,9 @@ export const ChatInput = ({
                       aria-pressed={active}
                       title={m.label}
                       onClick={() => setSelectedMode(m.id)}
+                      onFocus={(e) => e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })}
                       className={cn(
-                        'flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors',
+                        'flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs -outline-offset-2 font-medium transition-colors',
                         isAgent
                           ? active
                             ? 'border border-accent/40 bg-accent-soft text-accent shadow-lift'

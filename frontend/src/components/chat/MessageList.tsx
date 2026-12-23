@@ -1,4 +1,4 @@
-import React, { useRef, useEffect } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { Message, CraftMode } from '../../types';
 import { MessageBubble } from './MessageBubble';
 import { Compass, Code2, Lightbulb, Sparkles, Zap, ArrowUpRight, Cpu, Bot } from 'lucide-react';
@@ -85,6 +85,9 @@ const WORKBENCH_CARDS: WorkbenchCard[] = [
   },
 ];
 
+const NEAR_END = 48;
+const CARD_MARGIN = 12;
+
 export const MessageList = ({
   messages,
   isGenerating,
@@ -94,28 +97,79 @@ export const MessageList = ({
   onQuickPrompt,
   onApprovalDecision,
 }: MessageListProps) => {
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const prevMessageCountRef = useRef(0);
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  // False from the moment the reader scrolls up until they return to the end.
+  const followRef = useRef(true);
+  const lastTopRef = useRef(0);
 
-  useEffect(() => {
-    const currentCount = messages.length;
-    if (currentCount > prevMessageCountRef.current) {
-      if (containerRef.current) {
-        containerRef.current.scrollTop = containerRef.current.scrollHeight;
-      }
+  const isEmpty = messages.length === 0;
+  const showNewest = useCallback(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller || !followRef.current) return;
+    if (isEmpty) {
+      scroller.scrollTop = 0;
+      lastTopRef.current = 0;
+      return;
     }
-    prevMessageCountRef.current = currentCount;
-  }, [messages.length]);
+    const card = [...scroller.querySelectorAll('[data-approval-card]')].at(-1);
+    if (card) {
+      // A decision is needed: keep the whole card in view, even with text below it.
+      const area = scroller.getBoundingClientRect();
+      const box = card.getBoundingClientRect();
+      const below = box.bottom + CARD_MARGIN - area.bottom;
+      const above = box.top - CARD_MARGIN - area.top;
+      if (above < 0) scroller.scrollTop += above;
+      else if (below > 0) scroller.scrollTop += Math.min(below, above);
+    } else {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+    lastTopRef.current = scroller.scrollTop;
+  }, [isEmpty]);
+
+  const handleScroll = () => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const top = scroller.scrollTop;
+    const toEnd = scroller.scrollHeight - scroller.clientHeight - top;
+    if (isEmpty) followRef.current = top === 0;
+    else if (top < lastTopRef.current) followRef.current = toEnd < 2;
+    else if (toEnd < NEAR_END) followRef.current = true;
+    lastTopRef.current = top;
+  };
+
+  // Covers growing text, opening details and window size changes alike.
+  useEffect(() => {
+    const observer = new ResizeObserver(showNewest);
+    if (scrollerRef.current) observer.observe(scrollerRef.current);
+    if (contentRef.current) observer.observe(contentRef.current);
+    return () => observer.disconnect();
+  }, [showNewest]);
+
+  // Opening a chat, sending a message and a request for approval always come into view.
+  const newestFirst = [...messages].reverse();
+  const lastPromptId = newestFirst.find((m) => m.role === 'user')?.id;
+  const approvalId = newestFirst.find((m) => m.approvalRequired)?.approvalRequired?.actionId;
+  useLayoutEffect(() => {
+    followRef.current = true;
+    showNewest();
+  }, [lastPromptId, approvalId, showNewest]);
 
   const firstName = userName?.split(' ')[0] || userName?.split('@')[0] || 'Maker';
   const lastIsEmptyAssistant =
     messages.length > 0 && messages[messages.length - 1].role === 'assistant' && !messages[messages.length - 1].content;
 
   return (
-    <div ref={containerRef} className="flex-1 overflow-y-auto">
-      <div className="mx-auto flex min-h-full w-full max-w-4xl flex-col px-4 sm:px-6">
-        {messages.length === 0 ? (
+    <div
+      ref={scrollerRef}
+      onScroll={handleScroll}
+      data-testid="message-scroller"
+      className="min-h-0 flex-1 overflow-y-auto [container-type:size]"
+    >
+      {/* Otherwise the browser may look up the host of a link before anyone opens it. */}
+      <meta httpEquiv="x-dns-prefetch-control" content="off" />
+      <div ref={contentRef} className="mx-auto flex min-h-full w-full max-w-4xl flex-col px-4 sm:px-6">
+        {isEmpty ? (
           <div className="flex flex-1 flex-col justify-center py-10 sm:py-16">
             {/* Studio Workbench Header */}
             <div className="mb-8">
@@ -225,7 +279,7 @@ export const MessageList = ({
                 </div>
               </div>
             )}
-            <div ref={messagesEndRef} className="h-4 shrink-0" />
+            <div className="h-4 shrink-0" />
           </div>
         )}
       </div>

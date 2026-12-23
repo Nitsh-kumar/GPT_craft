@@ -246,7 +246,7 @@ export const PersonalizationModal: React.FC<PersonalizationModalProps> = ({
                   value={profileText}
                   onChange={(e) => setProfileText(e.target.value)}
                   placeholder="e.g., I am a Senior Full-Stack Engineer working with FastAPI, React 19, and PostgreSQL. I prefer clean modular architecture."
-                  className="mt-2.5 w-full rounded-xl border border-line bg-canvas p-3 text-sm text-ink placeholder:text-ink-3 focus:border-ember focus:outline-none focus:ring-1 focus:ring-ember"
+                  className="mt-2.5 w-full rounded-xl border border-line bg-canvas p-3 text-sm text-ink placeholder:text-ink-3 focus:border-ember"
                 />
                 <div className="mt-2 flex flex-wrap gap-1.5">
                   <span className="self-center text-[11px] font-medium text-ink-3">Quick Presets:</span>
@@ -278,7 +278,7 @@ export const PersonalizationModal: React.FC<PersonalizationModalProps> = ({
                   value={styleText}
                   onChange={(e) => setStyleText(e.target.value)}
                   placeholder="e.g., Be concise, direct, and code-first. Omit polite filler phrases. Always include clean TypeScript interfaces and handle edge cases."
-                  className="mt-2.5 w-full rounded-xl border border-line bg-canvas p-3 text-sm text-ink placeholder:text-ink-3 focus:border-ember focus:outline-none focus:ring-1 focus:ring-ember"
+                  className="mt-2.5 w-full rounded-xl border border-line bg-canvas p-3 text-sm text-ink placeholder:text-ink-3 focus:border-ember"
                 />
                 <div className="mt-2 flex flex-wrap gap-1.5">
                   <span className="self-center text-[11px] font-medium text-ink-3">Quick Presets:</span>
@@ -310,7 +310,7 @@ export const PersonalizationModal: React.FC<PersonalizationModalProps> = ({
                   data-testid="save-instructions-button"
                   onClick={handleSaveInstructions}
                   disabled={saving}
-                  className="flex items-center gap-2 rounded-xl bg-ember px-5 py-2.5 text-sm font-medium text-on-ember shadow-lift transition-all hover:brightness-105 active:translate-y-px disabled:opacity-50"
+                  className="flex items-center gap-2 rounded-xl bg-ember px-5 py-2.5 text-sm font-medium text-on-ember shadow-lift transition-all hover:bg-ember-hover active:translate-y-px disabled:opacity-50"
                 >
                   {saving ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
                   Save Instructions
@@ -334,7 +334,7 @@ export const PersonalizationModal: React.FC<PersonalizationModalProps> = ({
                   onClick={handleToggleMemory}
                   aria-pressed={memoryEnabled}
                   className={cn(
-                    'relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none',
+                    'relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out',
                     memoryEnabled ? 'bg-ember' : 'bg-line-strong'
                   )}
                 >
@@ -355,12 +355,12 @@ export const PersonalizationModal: React.FC<PersonalizationModalProps> = ({
                   value={newMemoryContent}
                   onChange={(e) => setNewMemoryContent(e.target.value)}
                   placeholder="Add a new memory (e.g., Prefers Tailwind v4 with Vite)"
-                  className="flex-1 rounded-xl border border-line bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-3 focus:border-ember focus:outline-none focus:ring-1 focus:ring-ember"
+                  className="flex-1 rounded-xl border border-line bg-canvas px-3 py-2 text-sm text-ink placeholder:text-ink-3 focus:border-ember"
                 />
                 <select
                   value={newMemoryCategory}
                   onChange={(e) => setNewMemoryCategory(e.target.value as MemoryCategory)}
-                  className="rounded-xl border border-line bg-canvas px-3 py-2 text-xs font-medium text-ink focus:border-ember focus:outline-none"
+                  className="rounded-xl border border-line bg-canvas px-3 py-2 text-xs font-medium text-ink focus:border-ember"
                 >
                   <option value="general">General</option>
                   <option value="tech_stack">Tech Stack</option>

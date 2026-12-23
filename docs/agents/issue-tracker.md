@@ -18,6 +18,14 @@ Infer the repo from `git remote -v`; `gh` does this automatically when run insid
 
 File issues only into the user's own repo. Never file into `mattpocock/skills` (the upstream repo for `mattpocock-skills`) unless the user owns it. In a fork, `gh` can default to the upstream parent, so before the first `gh issue create` of a session, check the target with `gh repo view --json nameWithOwner` and confirm it with the user if it is not their repo.
 
+## Work packages
+
+Create a work package from [`work-package.md`](../../.github/ISSUE_TEMPLATE/work-package.md): one agent, one branch, one pull request.
+
+- **Check everything**: `python scripts/verify.py` on Mac, Windows and Linux. `--only backend,docs` runs some parts, `--json FILE` saves the result. A part that could not run is reported as "not run", never as passed.
+- **Check the owned paths**: `python scripts/check_ownership.py --issue <number> --base origin/staging`.
+- **Start coordinators from a `staging` checkout**: `.claude/settings.json` makes new agent worktrees start from the current commit instead of `main`.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests.)_

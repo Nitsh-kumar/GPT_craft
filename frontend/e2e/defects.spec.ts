@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { test, expect, type Locator, type Page } from '@playwright/test';
 
 // Offline checks for defects seen in the chat screen. Every API answer is mocked.
@@ -46,12 +47,18 @@ async function controlStream(page: Page) {
     const encoder = new TextEncoder();
     window.fetch = (input, init) => {
       const url = String(input instanceof Request ? input.url : input);
-      if (!url.includes('/chat/stream')) return realFetch(input, init);
+      if (!url.includes('/chat/stream') && !url.endsWith('/chat/approval')) return realFetch(input, init);
+      if (url.endsWith('/chat/approval')) {
+        const sent = window as unknown as { decisions?: unknown[]; held?: boolean };
+        (sent.decisions ??= []).push(JSON.parse(String(init?.body)));
+        if (sent.held) return new Promise<Response>(() => undefined);
+      }
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
           Object.assign(window, {
             feed: (text: string) => controller.enqueue(encoder.encode(text)),
             finish: () => controller.close(),
+            drop: () => controller.error(new TypeError('network error')),
           });
         },
       });
@@ -65,6 +72,9 @@ async function controlStream(page: Page) {
       await feed(DONE.replace('completed', status));
       await page.evaluate(() => (window as unknown as { finish(): void }).finish());
     },
+    drop: () => page.evaluate(() => (window as unknown as { drop(): void }).drop()),
+    decisions: () => page.evaluate(() => (window as unknown as { decisions?: unknown[] }).decisions ?? []),
+    hold: () => page.evaluate(() => { (window as unknown as { held: boolean }).held = true; }),
     chunk: (content: string) => feed(`data: ${JSON.stringify({ type: 'chunk', content })}\n\n`),
     start: () => feed('data: {"type":"start","conversation_id":1,"model_used":"test/model","mode_used":"standard"}\n\n'),
   };
@@ -368,6 +378,9 @@ test('messages that did not change are not rendered again while a reply streams'
 
 /** Contrast of every piece of text inside enabled buttons, on its real (blended) background. */
 async function lowContrast(page: Page): Promise<string[]> {
+  // Entrance animations start transparent; look at the screen once they are over.
+  await page.evaluate(() => Promise.all(document.getAnimations()
+    .filter((a) => a.effect?.getComputedTiming().iterations !== Infinity).map((a) => a.finished.catch(() => undefined))));
   return page.evaluate(() => {
     type Rgba = [number, number, number, number];
     const pen = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!;
@@ -384,16 +397,25 @@ async function lowContrast(page: Page): Promise<string[]> {
       return sum + k * (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
     }, 0);
     const problems = new Set<string>();
-    for (const button of document.querySelectorAll('button:not(:disabled), a')) {
+    for (const button of document.querySelectorAll('button:not(:disabled), a, [data-testid*="badge"]')) {
       if (!button.getClientRects().length) continue;
       const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         const holder = node.parentElement!;
         if (!node.textContent?.trim() || !holder.getClientRects().length) continue;
         const layers: Rgba[] = [];
-        for (let el: Element | null = holder; el; el = el.parentElement) layers.unshift(parse(getComputedStyle(el).backgroundColor));
+        // Opacity of an element also applies to everything inside it.
+        const chain: Element[] = [];
+        for (let el: Element | null = holder; el; el = el.parentElement) chain.unshift(el);
+        let opacity = 1;
+        for (const el of chain) {
+          opacity *= Number(getComputedStyle(el).opacity);
+          const [red, green, blue, alpha] = parse(getComputedStyle(el).backgroundColor);
+          layers.push([red, green, blue, alpha * opacity]);
+        }
         const back = layers.reduce((base, layer) => over(layer, base), [255, 255, 255, 1] as Rgba);
-        const text = over(parse(getComputedStyle(holder).color), back);
+        const ink = parse(getComputedStyle(holder).color);
+        const text = over([ink[0], ink[1], ink[2], ink[3] * opacity], back);
         const [hi, lo] = [light(text), light(back)].sort((a, b) => b - a);
         const ratio = (hi + 0.05) / (lo + 0.05);
         if (ratio < 4.5) problems.add(`${node.textContent.trim().slice(0, 30)}: ${ratio.toFixed(2)}`);
@@ -442,13 +464,30 @@ for (const theme of ['light', 'dark'] as const) {
       await stream.feed(sse('action_result', { actionId: 'r1', tool: 'read_workspace_file', output: 'Error: missing', durationMs: 1200 }));
       await stream.feed(sse('approval_required', approval()));
       await stream.end('interrupted');
-      await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Failed');
+      await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Waiting for approval');
+      await expect(page.getByTestId('status-badge-read_workspace_file')).toHaveText('Failed');
       expect(await lowContrastWithHover(page, main)).toEqual([]);
       await page.getByTestId('approval-modify-btn').click();
       expect(await lowContrastWithHover(page, page.getByTestId('approval-card'))).toEqual([]);
       await page.getByRole('button', { name: 'Cancel' }).click();
       await page.getByTestId('approval-reject-btn').click();
       expect(await lowContrastWithHover(page, page.getByTestId('approval-card'))).toEqual([]);
+    });
+
+    test('text that moves or fades stays readable', async ({ browser, baseURL }) => {
+      const context = await browser.newContext({ baseURL, reducedMotion: 'no-preference' });
+      const page = await context.newPage();
+      await open(page, { theme });
+      const stream = await controlStream(page);
+      await page.goto('/chat');
+      await send(page, 'Read', true);
+      await stream.feed(sse('action_call', { actionId: 'r1', tool: 'read_workspace_file', args: { path: 'a.md' }, tier: 1 }));
+      await expect(page.getByTestId('status-badge-read_workspace_file')).toBeVisible();
+      await page.waitForTimeout(600); // Entrance animations are over.
+      const found = new Set<string>();
+      for (const end = Date.now() + 2300; Date.now() < end;) (await lowContrast(page)).forEach((p) => found.add(p));
+      expect([...found]).toEqual([]);
+      await context.close();
     });
 
     test('keyboard focus is visible on every control', async ({ page }) => {
@@ -497,3 +536,279 @@ for (const theme of ['light', 'dark'] as const) {
     });
   });
 }
+
+const command = (over: Record<string, unknown> = {}) => ({
+  actionId: 'act_1', tool: 'run_terminal_command', tier: 2, rationale: 'Run the tests.', diff: '',
+  parameters: { command: `npm test -- ${'src/a/long/path/file.test.ts '.repeat(30)}&& echo LAST_PART` }, ...over,
+});
+const external = (parameters: Record<string, unknown>, over: Record<string, unknown> = {}) => ({
+  actionId: 'act_1', tool: 'send_email', tier: 3, rationale: 'Send the report.', diff: '', parameters, ...over,
+});
+
+/** Runs one agent turn that ends with the given approval request. */
+async function askFor(page: Page, stream: Awaited<ReturnType<typeof controlStream>>, request: unknown) {
+  await page.goto('/chat');
+  await send(page, 'Do it', true);
+  await stream.feed(sse('approval_required', request));
+  await stream.end('interrupted');
+  await expect(page.getByTestId('approval-approve-btn')).toBeEnabled();
+}
+
+async function expectClickable(page: Page, target: Locator) {
+  await expectFullyShown(page, target);
+  await expect.poll(() => target.evaluate((el) => {
+    const box = el.getBoundingClientRect();
+    return [[box.left + 4, box.top + 4], [box.right - 4, box.bottom - 4]].every(([x, y]) => el.contains(document.elementFromPoint(x, y)));
+  })).toBe(true);
+}
+
+test.describe('several approvals in one reply', () => {
+  const first = approval({ parameters: { path: 'first.md', content: 'FIRST' }, diff: '+FIRST' });
+  const second = approval({ actionId: 'act_2', parameters: { path: 'second.md', content: 'SECOND' }, diff: '+SECOND' });
+
+  for (const way of ['approve', 'modify', 'reject'] as const) {
+    test(`the second card holds only its own values after ${way}`, async ({ page }) => {
+      await open(page);
+      const stream = await controlStream(page);
+      await askFor(page, stream, first);
+      if (way === 'approve') {
+        await page.getByTestId('approval-approve-btn').click();
+      } else if (way === 'modify') {
+        await page.getByTestId('approval-modify-btn').click();
+        await page.getByRole('textbox', { name: 'New Content' }).fill('EDITED FIRST');
+        await page.getByTestId('approval-submit-modify-btn').click();
+      } else {
+        await page.getByTestId('approval-reject-btn').click();
+        await page.getByTestId('approval-card').getByRole('textbox').fill('OLD FEEDBACK');
+        await page.getByTestId('approval-confirm-reject-btn').click();
+      }
+      await stream.feed(sse('action_result', { actionId: 'act_1', tool: 'edit_workspace_file', output: 'ok' }));
+      await stream.feed(sse('approval_required', second));
+      await expect(page.getByTestId('approval-target')).toHaveText('second.md');
+      // The first answer is still open, so a decision could not be sent yet.
+      await expect(page.getByTestId('approval-approve-btn')).toBeDisabled();
+      await stream.end('interrupted');
+      await page.getByTestId('approval-reject-btn').click();
+      await expect(page.getByTestId('approval-card').getByRole('textbox')).toHaveValue('');
+      await page.getByRole('button', { name: 'Cancel' }).click();
+      await page.getByTestId('approval-modify-btn').click();
+      await expect(page.getByRole('textbox', { name: 'File Path' })).toHaveValue('second.md');
+      await expect(page.getByRole('textbox', { name: 'New Content' })).toHaveValue('SECOND');
+      await page.getByTestId('approval-submit-modify-btn').click();
+      await expect.poll(async () => (await stream.decisions()).at(-1)).toEqual({
+        actionId: 'act_2', decision: 'modify', modifiedParams: { path: 'second.md', content: 'SECOND', mode: 'write' },
+      });
+    });
+  }
+
+  test('no second decision can be made while the first is being sent', async ({ page }) => {
+    await open(page);
+    const stream = await controlStream(page);
+    await askFor(page, stream, first);
+    await stream.hold();
+    await page.getByTestId('approval-approve-btn').click();
+    for (const id of ['approval-approve-btn', 'approval-modify-btn', 'approval-reject-btn']) await expect(page.getByTestId(id)).toBeDisabled();
+    expect(await stream.decisions()).toHaveLength(1);
+  });
+
+  test('the second card stays when the first answer is cut off', async ({ page }) => {
+    await open(page);
+    const stream = await controlStream(page);
+    await askFor(page, stream, first);
+    await page.getByTestId('approval-approve-btn').click();
+    await stream.feed(sse('approval_required', second));
+    await expect(page.getByTestId('approval-target')).toHaveText('second.md');
+    await stream.drop();
+    await expect(page.getByTestId('chat-error-banner')).toBeVisible();
+    await expect(page.getByTestId('approval-target')).toHaveText('second.md');
+    await expect(page.getByTestId('approval-approve-btn')).toBeEnabled();
+  });
+});
+
+test.describe('at 200% zoom', () => {
+  for (const [width, height] of [[450, 300], [640, 360], [720, 450]]) {
+    for (const [kind, request] of [
+      ['diff', approval({ rationale: 'Because. '.repeat(100) })],
+      ['command', command()],
+      ['external', external({ to: 'boss@example.com', body: longText(30) })],
+    ] as const) {
+      test(`the buttons of a ${kind} card can be used in a ${width * 2}x${height * 2} window`, async ({ page }) => {
+        await page.setViewportSize({ width, height });
+        await open(page);
+        const stream = await controlStream(page);
+        await askFor(page, stream, request);
+        for (const id of ['approval-reject-btn', 'approval-modify-btn', 'approval-approve-btn']) await expectClickable(page, page.getByTestId(id));
+        await expect(page.getByRole('button', { name: 'Approval needed' })).toBeHidden();
+        // It opens at its start, so that nobody approves what they have not seen.
+        await expect(page.getByTestId('approval-card').getByText(String(request.tool))).toBeInViewport({ ratio: 1 });
+        // Enough of the request is readable next to the buttons.
+        const room = await page.evaluate(() => {
+          const top = document.querySelector('[data-testid="message-scroller"]')!.getBoundingClientRect().top;
+          return document.querySelector('[data-testid="approval-approve-btn"]')!.getBoundingClientRect().top - top;
+        });
+        expect(room).toBeGreaterThan(80);
+        // Every part of it can be reached with the buttons still in place.
+        await page.getByText('End of the request').scrollIntoViewIfNeeded();
+        await expectClickable(page, page.getByTestId('approval-approve-btn'));
+        await page.getByTestId('approval-modify-btn').click();
+        await expect(page.getByTestId('approval-card').getByRole('textbox').first()).toBeInViewport();
+        await expectClickable(page, page.getByTestId('approval-submit-modify-btn'));
+        await page.getByRole('button', { name: 'Cancel' }).click();
+        await page.getByTestId('approval-reject-btn').click();
+        await expect(page.getByTestId('approval-card').getByRole('textbox')).toBeInViewport();
+        await expectClickable(page, page.getByTestId('approval-confirm-reject-btn'));
+        await page.getByTestId('approval-confirm-reject-btn').click();
+        await expect.poll(async () => (await stream.decisions()).length).toBe(1);
+      });
+    }
+  }
+});
+
+test.describe('the card shows everything that will run', () => {
+  test('every value of an external tool, in plain form', async ({ page }) => {
+    await page.setViewportSize({ width: 900, height: 600 });
+    await open(page, { history: [{ role: 'user', content: 'Send' }], pending: external({
+      to: 'boss@example.com', command: 'ls', host: 'production-db', count: 3, urgent: false, note: '',
+      attachments: [{ name: 'report.pdf' }], body: `${longText(40)}\n\nLAST LINE`,
+    }) });
+    await openSaved(page);
+    const card = page.getByTestId('approval-card');
+    for (const text of ['to', 'boss@example.com', 'command', 'ls', 'host', 'production-db', 'count', '3', 'urgent', 'false', 'note', '(empty)', 'report.pdf', 'LAST LINE']) {
+      await expect(card.getByTestId('approval-values')).toContainText(text);
+    }
+    await expect(card).not.toContainText('Unknown');
+    // Nothing is cut without a sign: a control says that there is more, and leads to it.
+    const more = page.getByRole('button', { name: 'More below' });
+    await expect(more).toBeVisible();
+    await expect(async () => {
+      if (await more.isVisible()) await more.click({ timeout: 500 });
+      await expect(more).toBeHidden({ timeout: 100 });
+    }).toPass({ timeout: 15000, intervals: [50] });
+    await expect(more).toBeHidden();
+    await expect(card.getByText('LAST LINE')).toBeInViewport();
+  });
+
+  test('changed values of an external tool are sent under their own names and types', async ({ page }) => {
+    await open(page);
+    const stream = await controlStream(page);
+    await askFor(page, stream, external({ to: 'a@example.com', count: 3 }));
+    await page.getByTestId('approval-modify-btn').click();
+    await page.getByRole('textbox', { name: 'to' }).fill('b@example.com');
+    await page.getByRole('textbox', { name: 'count' }).fill('four');
+    await expect(page.getByTestId('approval-submit-modify-btn')).toBeDisabled();
+    await page.getByRole('textbox', { name: 'count' }).fill('4');
+    await page.getByTestId('approval-submit-modify-btn').click();
+    await expect.poll(async () => (await stream.decisions()).at(-1)).toEqual({
+      actionId: 'act_1', decision: 'modify', modifiedParams: { to: 'b@example.com', count: 4 },
+    });
+  });
+
+  test('a request without values says so', async ({ page }) => {
+    await open(page, { history: [{ role: 'user', content: 'Go' }], pending: external({}) });
+    await openSaved(page);
+    await expect(page.getByTestId('approval-card')).toContainText('without any values');
+    await expect(page.getByTestId('approval-modify-btn')).toHaveCount(0);
+  });
+
+  test('a long command is complete and can be read to its end', async ({ page }) => {
+    await page.setViewportSize({ width: 900, height: 600 });
+    await open(page, { history: [{ role: 'user', content: 'Test' }], pending: command() });
+    await openSaved(page);
+    const shown = page.getByTestId('command-viewer');
+    await expect(shown).toContainText('LAST_PART');
+    // No box of its own that hides part of the text.
+    expect(await page.getByTestId('approval-card').evaluate((card) => [...card.querySelectorAll('*')].filter((el) => {
+      const style = getComputedStyle(el);
+      return style.overflowY !== 'visible' && el.scrollHeight > el.clientHeight + 1 && !el.matches('[role="region"]');
+    }).length)).toBe(0);
+  });
+
+  const hidden = 'echo ok\nrm x\u202egnp.exe\u200b\u2028end\ttab\u00a0nbsp\u001b[0m' + ' '.repeat(40) + 'tail';
+  for (const [kind, request] of [
+    ['command', command({ parameters: { command: hidden } })],
+    ['path', approval({ parameters: { path: hidden, content: 'x' }, diff: '+x' })],
+    ['value', external({ script: hidden })],
+  ] as const) {
+    test(`line breaks and hidden characters are visible in a ${kind}`, async ({ page }) => {
+      await open(page, { history: [{ role: 'user', content: 'Test' }], pending: request });
+      await openSaved(page);
+      const card = page.getByTestId('approval-card');
+      for (const mark of ['↵', 'U+202E', 'U+200B', 'U+2028', '⇥', 'U+00A0', 'U+001B', '40 spaces']) await expect(card).toContainText(mark);
+      expect(await card.evaluate((el) => /[\u202e\u200b\u2028\u00a0\u001b]/.test(el.textContent ?? ''))).toBe(false);
+      await page.getByTestId('approval-modify-btn').click();
+      await expect(page.getByTestId('hidden-characters')).toContainText('U+202E');
+    });
+  }
+});
+
+test.describe('an action whose result never arrived', () => {
+  for (const how of ['error', 'close', 'drop'] as const) {
+    for (const when of ['reply', 'approval'] as const) {
+      test(`is unknown after ${how} in the ${when}`, async ({ page }) => {
+        await open(page);
+        const stream = await controlStream(page);
+        const call = sse('action_call', { actionId: 'c1', tool: 'run_terminal_command', args: { command: 'make' }, tier: 2 });
+        if (when === 'approval') {
+          await page.goto('/chat');
+          await send(page, 'Do it', true);
+          await stream.feed(call);
+          await stream.feed(sse('approval_required', command({ parameters: { command: 'make' } })));
+          await stream.end('interrupted');
+          await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Waiting for approval');
+          await page.getByTestId('approval-approve-btn').click();
+        } else {
+          await page.goto('/chat');
+          await send(page, 'Do it', true);
+          await stream.feed(call);
+        }
+        await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Running');
+        if (how === 'error') await stream.feed(sse('error', { error: 'Failed' }));
+        else if (how === 'drop') await stream.drop();
+        else await page.evaluate(() => (window as unknown as { finish(): void }).finish());
+        await expect(page.getByTestId('chat-error-banner')).toBeVisible();
+        await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Result unknown');
+        await expect(page.getByTestId('status-badge-run_terminal_command')).toHaveText('Result unknown');
+        await expect(page.getByText(/^Running/)).toHaveCount(0);
+        await expect(page.getByText('may or may not have finished')).toBeVisible();
+      });
+    }
+  }
+});
+
+test('an approval does not move a reader who scrolled up, but says that it is needed', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 600 });
+  await open(page, { history: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: longText(80) }] });
+  const stream = await controlStream(page);
+  await openSaved(page);
+  await send(page, 'Edit', true);
+  await stream.feed(sse('thought', { thought: 'Look first' }));
+  await expect.poll(() => distanceFromEnd(page)).toBeLessThan(2);
+  await scroller(page).hover();
+  await page.mouse.wheel(0, -900);
+  await expect.poll(() => distanceFromEnd(page)).toBeGreaterThan(500);
+  const place = await scroller(page).evaluate((el) => el.scrollTop);
+  await stream.feed(sse('approval_required', approval()));
+  const notice = page.getByRole('button', { name: 'Approval needed' });
+  await expect(notice).toBeVisible();
+  await stream.end('interrupted');
+  await page.waitForTimeout(300);
+  expect(Math.abs(await scroller(page).evaluate((el) => el.scrollTop) - place)).toBeLessThan(2);
+  await notice.click();
+  await expectFullyShown(page, page.getByTestId('approval-card'));
+  await expect(notice).toBeHidden();
+  await expect(page.getByTestId('approval-card')).toBeFocused();
+});
+
+test('font licences ship with the app', async ({ page }) => {
+  for (const font of ['inter', 'outfit', 'jetbrains-mono']) {
+    const text = await (await page.request.get(`/font-licenses/${font}.txt`)).text();
+    expect(text).toBe(readFileSync(`node_modules/@fontsource-variable/${font}/LICENSE`, 'utf8'));
+  }
+});
+
+test('the start screen makes no false claims', async ({ page }) => {
+  await open(page);
+  await page.goto('/chat');
+  await expect(page.locator('h1')).toBeVisible();
+  await expect(page.locator('main')).not.toContainText(/groq|lpu|⌘K|mixture of experts/i);
+});

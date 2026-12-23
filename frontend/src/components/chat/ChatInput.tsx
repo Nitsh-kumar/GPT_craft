@@ -114,10 +114,11 @@ export const ChatInput = ({
   }, []);
 
   return (
-    <div className="w-full bg-canvas px-4 pt-2 pb-4 sm:px-8">
+    <div data-composer className="w-full bg-canvas px-4 pt-2 pb-4 sm:px-8">
       <div className="mx-auto max-w-3xl">
         <div
           data-focus-ring
+          data-composer-box
           className={cn(
             'w-full outline-accent has-[textarea:focus-visible]:outline-2 rounded-2xl border border-line-strong bg-raised shadow-lift transition-[border-color,box-shadow] duration-200',
             !disabled && 'focus-within:border-ember focus-within:shadow-float',
@@ -140,13 +141,12 @@ export const ChatInput = ({
                   : `Message ${selected?.name || 'GPTCraft'}…`
             }
             disabled={disabled || isGenerating}
-            className="m-0 block max-h-52 w-full resize-none overflow-y-auto border-0 bg-transparent px-4 pt-4 pb-2 text-[0.95rem] leading-relaxed text-ink outline-none placeholder:text-ink-3 focus:ring-0 focus-visible:outline-none"
+            className="m-0 block max-h-52 min-h-[52px] w-full resize-none overflow-y-auto border-0 bg-transparent px-4 pt-4 pb-2 text-[0.95rem] leading-relaxed text-ink outline-none placeholder:text-ink-3 focus:ring-0 focus-visible:outline-none"
             rows={1}
-            style={{ minHeight: '52px' }}
           />
 
-          <div className="flex items-center justify-between gap-2 px-2.5 pb-2.5">
-            <div className="flex min-w-0 items-center gap-1">
+          <div data-composer-controls className="flex items-center justify-between gap-2 px-2.5 pb-2.5">
+            <div data-composer-options className="flex min-w-0 items-center gap-1">
               {/* Model selector */}
               <div className="relative" ref={menuRef}>
                 <button
@@ -282,7 +282,7 @@ export const ChatInput = ({
           </div>
         </div>
 
-        <div className="mt-2 flex items-center justify-between px-1 text-[11px] text-ink-3 font-mono">
+        <div data-composer-hint className="mt-2 flex items-center justify-between px-1 text-[11px] text-ink-3 font-mono">
           <span>Enter to send · Shift + Enter for new line</span>
           {memoryEnabled ? (
             <span className="flex items-center gap-1.5 max-sm:hidden" data-testid="memory-active-indicator">
@@ -290,7 +290,7 @@ export const ChatInput = ({
               <span>Memory & Personalization Active</span>
             </span>
           ) : (
-            <span className="max-sm:hidden" data-testid="memory-paused-indicator">⚡ Groq LPU Engine</span>
+            <span className="max-sm:hidden" data-testid="memory-paused-indicator">Memory is off</span>
           )}
         </div>
       </div>

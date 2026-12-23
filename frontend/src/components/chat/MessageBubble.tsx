@@ -11,6 +11,8 @@ interface MessageBubbleProps {
   modelName?: string;
   modeName?: CraftMode;
   isStreaming?: boolean;
+  /** Something is being sent or received, so a decision could not be sent now. */
+  isBusy?: boolean;
   onApprovalDecision?: (
     actionId: string,
     decision: 'approve' | 'modify' | 'reject',
@@ -46,6 +48,7 @@ export const MessageBubble = memo(function MessageBubble({
   modelName = 'GPTCraft Engine',
   modeName = 'standard',
   isStreaming = false,
+  isBusy = false,
   onApprovalDecision,
 }: MessageBubbleProps) {
   const isUser = message.role === 'user';
@@ -135,6 +138,7 @@ export const MessageBubble = memo(function MessageBubble({
           thoughts={message.thoughts}
           actions={message.actions}
           isStreaming={isStreaming}
+          awaitingApproval={hasApproval}
           defaultExpanded={isStreaming}
           className="mb-3"
         />
@@ -143,8 +147,11 @@ export const MessageBubble = memo(function MessageBubble({
       {/* Human-In-The-Loop Approval Card */}
       {message.approvalRequired && (
         <ApprovalCard
+          // A new card per action: nothing typed for one may be sent for another.
+          key={message.approvalRequired.actionId}
           approval={message.approvalRequired}
           onDecision={onApprovalDecision || (() => {})}
+          disabled={isBusy}
         />
       )}
 

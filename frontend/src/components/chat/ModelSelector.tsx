@@ -61,9 +61,6 @@ export const ModelSelector = ({ models, selectedModel, onSelect, userPlan, varia
             <span className="text-sm font-bold tracking-tight text-zinc-900 dark:text-zinc-100">
               {selected.name}
             </span>
-            <span className="text-[10px] font-medium text-zinc-500 uppercase tracking-wider">
-              Groq powered
-            </span>
           </div>
         )}
         <ChevronDown size={isCompact ? 12 : 14} className={cn("text-zinc-500 transition-transform duration-300", isOpen && "rotate-180")} />

@@ -277,6 +277,29 @@
 .prose-craft th { color: var(--ink-2); font-weight: 600; background: var(--sunken); }
 .prose-craft hr { border: 0; border-top: 1px solid var(--line); }
 
+/* ---------- Approval card ----------
+ * Normally the card fits the message area (100cqh) and only its details scroll.
+ * In a very low area, such as a small window at 200% zoom, the card scrolls with
+ * the messages and its buttons stay at the lower edge. */
+.approval-card { max-height: calc(100cqh - 2rem); }
+.approval-details { min-height: 0; overflow-y: auto; }
+.approval-actions { position: sticky; bottom: 0; }
+@container (max-height: 22rem) {
+  .approval-card { max-height: none; }
+  .approval-details { overflow-y: visible; }
+}
+/* Then a waiting decision gets the space; the message box stays usable. */
+@media (max-height: 30rem) {
+  main:has([data-approval-card]) {
+    [data-composer] { padding-block: 0.25rem 0.5rem; }
+    [data-composer-box] { display: flex; align-items: center; }
+    [data-composer-box] textarea { min-height: 2.75rem; max-height: 4.5rem; padding-block: 0.6rem; }
+    [data-composer-box] textarea::placeholder { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    [data-composer-controls] { padding-block: 0.25rem; }
+    [data-composer-options], [data-composer-hint], div:has(> [data-quota]) { display: none; }
+  }
+}
+
 /* ---------- Theme change: ink-spread reveal ---------- */
 ::view-transition-old(root),
 ::view-transition-new(root) {

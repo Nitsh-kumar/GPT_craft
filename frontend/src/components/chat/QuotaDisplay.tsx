@@ -15,7 +15,7 @@ export const QuotaDisplay = ({ quota, isLoading }: QuotaDisplayProps) => {
   const tone = isExhausted ? 'text-danger' : isNearLimit ? 'text-warn' : 'text-ink';
 
   return (
-    <div className="flex items-center gap-4 text-xs text-ink-3 tabular-nums" aria-label="Daily usage remaining">
+    <div data-quota className="flex items-center gap-4 text-xs text-ink-3 tabular-nums" aria-label="Daily usage remaining">
       <div className="flex items-baseline gap-1.5">
         <span className={cn('font-medium', tone)}>{quota.requestsRemaining}</span>
         <span>/ {quota.totalRequests} requests</span>

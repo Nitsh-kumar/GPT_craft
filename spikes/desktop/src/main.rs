@@ -13,6 +13,7 @@ fn save(s: &S) { let r = s.res.lock().unwrap(); if let Ok(p) = env::var("SPIKE_O
 fn ui_ready(s: State<S>, w: tauri::WebviewWindow) {
     s.res.lock().unwrap()["ui_ready_ms"] = json!(s.t0.elapsed().as_millis() as u64);
     if var("SPIKE_HIDE", "1") == "1" { let _ = w.hide(); }
+    std::thread::spawn({ let w = w.clone(); move || { std::thread::sleep(std::time::Duration::from_secs(3)); let s = w.state::<S>(); s.res.lock().unwrap()["window_visible"] = json!(w.is_visible().unwrap_or(true)); save(&s); } });
     save(&s);
     send(&s, json!({"id":"chat","method":"POST","path":"/spike/chat"}));
     send(&s, json!({"id":"long","method":"GET","path":format!("/spike/stream?n={}&ms={}", var("SPIKE_N","200"), var("SPIKE_MS","50"))}));

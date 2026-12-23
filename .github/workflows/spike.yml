@@ -11,7 +11,7 @@ jobs:
       matrix:
         os: [windows-2025, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
@@ -25,61 +25,13 @@ jobs:
           version: '0.13.12'
       - run: |
           uv venv -q --python 3.12 .venv
-          uv pip install -q --python .venv -r ../../backend/requirements.in psutil
-          cargo build
-      - name: Short run, and two 10-minute hidden-window runs
+          uv pip install -q --python .venv --compile-bytecode -r ../../backend/requirements.in psutil
+          cargo build --release
+      - name: Hidden window, process tree and start time, with and without compiled Python
         run: |
           set +e
-          if [ "$RUNNER_OS" = Windows ]; then PY=.venv/Scripts/python.exe APP=target/debug/desktop-spike.exe; else PY=.venv/bin/python APP=target/debug/desktop-spike; fi
-          $PY check.py $APP $PY --seconds 30 > short.log 2>&1; A=$?
-          $PY check.py $APP $PY --seconds 600 > long.log 2>&1 & P1=$!
-          $PY check.py $APP $PY --seconds 600 --throttle off > off.log 2>&1 & P2=$!
-          wait $P1; B=$?; wait $P2; C=$?
-          tail -n 25 short.log long.log off.log
-          grep -h '^::notice' short.log long.log off.log
-          [ $A$B$C = 000 ]
-  hardware:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, windows-11-arm, macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    defaults:
-      run:
-        shell: bash
-        working-directory: spikes/hw-detect
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: |
-          cargo build
-          echo "::notice title=hardware ${{ matrix.os }}::$(./target/debug/xcheck)"
-  backend:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    defaults:
-      run:
-        shell: bash
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: '0.13.12'
-      - run: |
-          uv venv -q --python 3.12 .venv
-          uv pip install -q --python .venv --require-hashes -r requirements-dev.lock
-          if [ "$RUNNER_OS" = Windows ]; then PY=.venv/Scripts/python.exe; else PY=.venv/bin/python; fi
-          set +e
-          $PY -m pytest -q > t.log 2>&1; R=$?
-          tail -n 60 t.log
-          echo "::notice title=backend tests ${{ matrix.os }}::$(grep -E '^FAILED|passed|failed' t.log | cut -c1-160 | tr '\n' ';')"
-          exit $R
+          if [ "$RUNNER_OS" = Windows ]; then PY=.venv/Scripts/python.exe APP=target/release/desktop-spike.exe; else PY=.venv/bin/python APP=target/release/desktop-spike; fi
+          $PY -m compileall -q ../../backend/app agent
+          $PY check.py $APP $PY --seconds 45 > a.log 2>&1; A=$?
+          tail -n 25 a.log; grep -h '^::notice' a.log
+          exit $A

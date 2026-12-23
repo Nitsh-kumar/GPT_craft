@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, ForeignKey, Date, LargeBinary
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
@@ -86,12 +88,16 @@ class UserDailyLimit(Base):
 class Conversation(Base):
     """Conversation database model"""
     __tablename__ = "conversations"
-    # Checkpoints are keyed by conversation id, so SQLite must not reuse one.
+    # SQLite would otherwise give the id of a deleted conversation to a new one.
     __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     title = Column(String, nullable=False, default="New Conversation")
+    # Unique for all time, unlike id. Work that can outlive a conversation, such as a
+    # running reply and its checkpoints, is tied to this. Nullable so that a release
+    # without the column can still be rolled back to; migrate fills in the gaps.
+    thread_id = Column(String, unique=True, index=True, default=lambda: uuid4().hex)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 

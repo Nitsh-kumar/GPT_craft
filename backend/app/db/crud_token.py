@@ -14,6 +14,7 @@ from app.db.models import DailyQuota, QuotaReservation, Message, GenerationDetai
 @dataclass(frozen=True)
 class AssistantReply:
     conversation_id: int
+    thread_id: str
     content: str
     model: str
     mode: str
@@ -136,6 +137,7 @@ class TokenUsageCRUD:
             conversation = db.scalar(select(Conversation).where(
                 Conversation.id == assistant.conversation_id,
                 Conversation.user_id == user_id,
+                Conversation.thread_id == assistant.thread_id,
             ).with_for_update())
             if conversation is not None:
                 message = Message(conversation_id=conversation.id, role="assistant", content=assistant.content)

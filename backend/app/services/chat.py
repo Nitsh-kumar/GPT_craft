@@ -15,10 +15,11 @@ from langgraph.types import Command, Interrupt
 from starlette.concurrency import run_in_threadpool
 
 from app.ai.graph.agent import agent
+from app.ai.graph.history import NO_RESULT, NOT_RUN, tool_note, unanswered_calls
 from app.ai.llm import CRAFT_MODES, resolve_model
 from app.ai.tools import get_tool_tier, truncate_tool_output
 from app.core.config import get_settings
-from app.db.crud_chat import ChatCRUD
+from app.db.crud_chat import ChatCRUD, lock_conversation
 from app.db.crud_token import AssistantReply, TokenUsageCRUD
 from app.db.session import SessionLocal
 from app.services.memory import MemoryService
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class PreparedChat:
     conversation_id: int
+    thread_id: str
     reservation_id: str
     user_id: int
     user_message: str
@@ -44,6 +46,7 @@ class PreparedChat:
 @dataclass(frozen=True)
 class PreparedApproval:
     conversation_id: int
+    thread_id: str
     reservation_id: str
     user_id: int
     action_id: str
@@ -90,6 +93,7 @@ def _current_interrupt(state) -> Optional[Interrupt]:
 
 def _persist_approval(
     conversation_id: int,
+    thread_id: str,
     user_id: int,
     interrupt_item: dict,
     model_used: Optional[str] = None,
@@ -106,6 +110,7 @@ def _persist_approval(
             db=db,
             action_id=action_id,
             conversation_id=conversation_id,
+            thread_id=thread_id,
             user_id=user_id,
             tool_name=tool_name,
             tier=tier,
@@ -126,10 +131,20 @@ def _persist_approval(
     }
 
 
-def _persist_memories(user_id: int, message: str, conversation_id: int) -> None:
+def _thread_id(conversation) -> str:
+    if not conversation.thread_id:
+        # Never guess: conversations sharing a key would share their saved state.
+        logger.error("Conversation has no thread_id. Run python -m app.db.migrate")
+        raise HTTPException(503, "This conversation is not available until the database is upgraded.")
+    return conversation.thread_id
+
+
+def _persist_memories(user_id: int, message: str, conversation_id: int, thread_id: str) -> None:
     if not message:
         return
     with SessionLocal() as db:
+        if not lock_conversation(db, conversation_id, user_id, thread_id):
+            return  # Deleted while the reply was running.
         MemoryService.persist_extracted_memories(
             db=db,
             user_id=user_id,
@@ -165,12 +180,15 @@ class ChatService:
         mode = (mode or "standard").lower()
         if mode not in CRAFT_MODES:
             raise HTTPException(422, "Unknown Craft Mode")
-        history = []
+        history, open_calls, thread_id = [], [], None
         if conversation_id is not None:
             conversation = ChatCRUD.get_conversation(db, conversation_id)
             if not conversation or conversation.user_id != user_id:
                 raise HTTPException(404, "Conversation not found")
+            thread_id = _thread_id(conversation)
             history = ChatCRUD.get_messages_for_conversation(db, conversation_id)
+            state = agent.get_state({"configurable": {"thread_id": thread_id}})
+            open_calls = unanswered_calls(state.values.get("messages") or [])
 
         user_instructions, relevant_memories = ChatService._load_personalization(
             db, user_id, message
@@ -181,35 +199,33 @@ class ChatService:
             for m in history
         ]
         messages.append(HumanMessage(content=message))
+        # Answer the calls the conversation stopped on, before anything else is added.
+        notes = [tool_note(call, NO_RESULT) for call in open_calls]
         reservation = TokenUsageCRUD.reserve(
             db,
             user_id,
             user_tier,
-            prompt_bound(messages, mode, user_instructions, relevant_memories),
+            prompt_bound(notes + messages, mode, user_instructions, relevant_memories),
             request_id or str(uuid4()),
         )
         try:
-            if conversation_id is None:
-                conversation = ChatCRUD.create_conversation(
-                    db,
-                    user_id,
-                    message[:30] + ("..." if len(message) > 30 else ""),
-                )
-                conversation_id = conversation.id
-            # A new message moves the conversation past any card still open.
-            ChatCRUD.supersede_approvals(db, conversation_id)
-            ChatCRUD.add_message(db, conversation_id, "user", message)
-            db.commit()
+            turn = ChatCRUD.start_turn(db, user_id, message, conversation_id, thread_id)
+            if turn is None:
+                raise HTTPException(404, "Conversation not found")
         except Exception:
             db.rollback()
             TokenUsageCRUD.finish(db, reservation, outcome="failed", tokens_used=0)
             raise
+        conversation_id, thread_id, card_retired = turn
+        if card_retired and len(open_calls) == 1:
+            notes = [tool_note(open_calls[0], NOT_RUN)]
         return PreparedChat(
             conversation_id=conversation_id,
+            thread_id=thread_id,
             reservation_id=reservation,
             user_id=user_id,
             user_message=message,
-            messages=messages,
+            messages=notes + messages,
             user_instructions=user_instructions,
             relevant_memories=relevant_memories,
             model=model,
@@ -232,18 +248,24 @@ class ChatService:
             raise HTTPException(404, "Approval request not found or unauthorized.")
         if approval.status != "pending":
             raise HTTPException(409, "This approval request was already used or is no longer current.")
+        # Read now: the rows may be deleted while the decision is being prepared.
+        conversation_id, tool_name, model_used = approval.conversation_id, approval.tool_name, approval.model_used
+        conversation = ChatCRUD.get_conversation(db, conversation_id)
+        if conversation is None or conversation.user_id != user_id:
+            raise HTTPException(404, "Approval request not found or unauthorized.")
+        thread_id = _thread_id(conversation)
 
-        state = agent.get_state({"configurable": {"thread_id": str(approval.conversation_id)}})
+        state = agent.get_state({"configurable": {"thread_id": thread_id}})
         current = _current_interrupt(state)
         if current is None or current.value.get("actionId") != action_id:
             ChatCRUD.claim_approval(db, action_id, "superseded")
             db.commit()
             raise HTTPException(409, "This approval request was already used or is no longer current.")
-        model = resolve_model(user_tier, approval.model_used)
+        model = resolve_model(user_tier, model_used)
         state_values = getattr(state, "values", None) or {}
         messages = list(state_values.get("messages") or [])
         if not messages:
-            history = ChatCRUD.get_messages_for_conversation(db, approval.conversation_id)
+            history = ChatCRUD.get_messages_for_conversation(db, conversation_id)
             messages = [
                 HumanMessage(content=m.content) if m.role == "user" else AIMessage(content=m.content)
                 for m in history
@@ -287,11 +309,12 @@ class ChatService:
             "shownFile": current.value.get("shownFile"),
         }
         return PreparedApproval(
-            conversation_id=approval.conversation_id,
+            conversation_id=conversation_id,
+            thread_id=thread_id,
             reservation_id=reservation,
             user_id=user_id,
             action_id=action_id,
-            tool_name=approval.tool_name,
+            tool_name=tool_name,
             decision=decision,
             interrupt_id=current.id,
             resume_payload=resume_payload,
@@ -309,6 +332,7 @@ class ChatService:
                 tokens_used=tokens_used,
                 assistant=AssistantReply(
                     prepared.conversation_id,
+                    prepared.thread_id,
                     text,
                     prepared.model,
                     getattr(prepared, "mode", "agent"),
@@ -316,7 +340,7 @@ class ChatService:
                 if outcome == "succeeded" and text is not None
                 else None,
             )
-            ChatCRUD.purge_if_deleted(db, prepared.conversation_id)
+            ChatCRUD.purge_if_deleted(db, prepared.thread_id)
             return result
 
     @staticmethod
@@ -447,6 +471,7 @@ class ChatService:
                     approval_payload = await run_in_threadpool(
                         _persist_approval,
                         prepared.conversation_id,
+                        prepared.thread_id,
                         prepared.user_id,
                         current.value,
                         prepared.model,
@@ -495,7 +520,7 @@ class ChatService:
             user_message = getattr(prepared, "user_message", "")
             if user_message:
                 await run_in_threadpool(
-                    _persist_memories, prepared.user_id, user_message, prepared.conversation_id
+                    _persist_memories, prepared.user_id, user_message, prepared.conversation_id, prepared.thread_id
                 )
 
             if is_agent_mode:
@@ -567,7 +592,7 @@ class ChatService:
                 "user_tier": prepared.tier,
                 "model_id": prepared.model,
                 "mode": prepared.mode,
-                "thread_id": str(prepared.conversation_id),
+                "thread_id": prepared.thread_id,
                 "cancel_event": prepared.cancel,
             }
         }
@@ -591,7 +616,7 @@ class ChatService:
     async def approval_events(prepared: PreparedApproval):
         config = {
             "configurable": {
-                "thread_id": str(prepared.conversation_id),
+                "thread_id": prepared.thread_id,
                 "user_id": prepared.user_id,
                 "user_tier": prepared.tier,
                 "model_id": prepared.model,

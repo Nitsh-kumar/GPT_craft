@@ -3,6 +3,7 @@ import asyncio
 import importlib
 import json
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from typing import Any
@@ -10,23 +11,29 @@ from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
 from app.ai.mcp.adapter import mcp_tool_to_structured_tool
 from app.ai.tools.workspace import TOOL_CAPABILITY_TIERS, edit_workspace_file
 from app.db.crud_chat import ChatCRUD
+from app.db.crud_token import TokenUsageCRUD
+from app.db.migrate import migrate
 from app.db.models import (
     AgentApproval,
     AgentCheckpoint,
     AgentCheckpointBlob,
     AgentCheckpointWrite,
     Conversation,
+    DailyQuota,
+    Message,
+    QuotaReservation,
     UserMemory,
 )
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, engine
 from app.services.chat import ChatService
+from tests.database import downgrade_conversations
 
 CHECKPOINT_MODELS = (AgentCheckpoint, AgentCheckpointBlob, AgentCheckpointWrite)
 
@@ -51,6 +58,35 @@ class ScriptedModel(BaseChatModel):
         message = AIMessage(content=step) if isinstance(step, str) else AIMessage(content="", tool_calls=step)
         message.usage_metadata = {"input_tokens": 5, "output_tokens": 5, "total_tokens": 10}
         return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+class StrictModel(ScriptedModel):
+    """Refuses history the way providers do: every tool call needs its results right after it."""
+
+    def _generate(self, messages, *args, **kwargs):
+        waiting = []
+        for message in messages:
+            if message.type == "tool":
+                assert message.tool_call_id in waiting, "result without its call"
+                waiting.remove(message.tool_call_id)
+                continue
+            assert not waiting, f"calls without results: {waiting}"
+            if message.type == "ai":
+                assert not message.invalid_tool_calls, "call that cannot be answered"
+                waiting = [c["id"] for c in message.tool_calls]
+        assert not waiting, f"calls without results: {waiting}"
+        return super()._generate(messages, *args, **kwargs)
+
+
+class HookedModel(ScriptedModel):
+    """Runs a callback once, while the reply is being generated."""
+    hook: Any = None
+
+    def _generate(self, *args, **kwargs):
+        hook, self.hook = self.hook, None
+        if hook:
+            hook()
+        return super()._generate(*args, **kwargs)
 
 
 def call(call_id, tool, **args):
@@ -101,14 +137,35 @@ def model(monkeypatch):
     return fake
 
 
+def use_model(monkeypatch, fake):
+    monkeypatch.setattr(importlib.import_module("app.ai.graph.agent"), "get_llm", lambda **kwargs: fake)
+    return fake
+
+
+@pytest.fixture
+def strict(chat, monkeypatch):
+    return use_model(monkeypatch, StrictModel())
+
+
+def refill(chat):
+    """Keep quota limits out of tests that send many messages."""
+    with SessionLocal() as db:
+        db.query(DailyQuota).filter_by(user_id=chat.user_id).update(
+            {"burst_count": 0, "requests_used": 0, "tokens_remaining": 1_000_000})
+        db.commit()
+
+
 class Session:
     def __init__(self, client, headers, user_id):
         self.client, self.headers, self.user_id = client, headers, user_id
         self.conversation_id = None
 
+    def post(self, message="go", mode="agent"):
+        return self.client.post("/chat/stream", headers=self.headers, json={
+            "message": message, "mode": mode, "conversation_id": self.conversation_id})
+
     def send(self, message="go"):
-        events = parse(self.client.post("/chat/stream", headers=self.headers, json={
-            "message": message, "mode": "agent", "conversation_id": self.conversation_id}))
+        events = parse(self.post(message))
         for data in pick(events, "done"):
             self.conversation_id = data["conversationId"]
         return events
@@ -303,6 +360,7 @@ def test_resolved_approval_cannot_be_reopened(chat, model, workspace):
     with SessionLocal() as db, pytest.raises(Exception):
         ChatCRUD.create_approval(
             db, action_id=card["actionId"], conversation_id=chat.conversation_id, user_id=chat.user_id,
+            thread_id=db.get(Conversation, chat.conversation_id).thread_id,
             tool_name="run_terminal_command", tier=2, parameters={}, rationale="")
     with SessionLocal() as db:
         assert db.get(AgentApproval, card["actionId"]).status == "reject"
@@ -386,7 +444,12 @@ def test_edit_without_a_record_of_the_shown_file_is_refused(workspace, monkeypat
 
 def stored(conversation_id):
     with SessionLocal() as db:
-        rows = [db.query(m).filter_by(thread_id=str(conversation_id)).count() for m in CHECKPOINT_MODELS]
+        conversation = db.get(Conversation, conversation_id)
+        if conversation is None:  # Count state that no longer belongs to any conversation.
+            owned = db.query(Conversation.thread_id)
+            rows = [db.query(m).filter(m.thread_id.not_in(owned)).count() for m in CHECKPOINT_MODELS]
+        else:
+            rows = [db.query(m).filter_by(thread_id=conversation.thread_id).count() for m in CHECKPOINT_MODELS]
         return rows + [db.query(AgentApproval).filter_by(conversation_id=conversation_id).count()]
 
 
@@ -448,9 +511,11 @@ def test_new_conversation_ignores_state_left_under_its_id(chat, model):
                 values = {c.name: getattr(row, c.name) for c in row_model.__table__.columns}
                 db.add(row_model(**{**values, "thread_id": str(next_id)}))
         db.commit()
-        assert any(stored(next_id))
-        assert ChatCRUD.create_conversation(db, chat.user_id, "New").id == next_id
-    assert stored(next_id) == [0, 0, 0, 0]
+    model.seen.clear()
+    chat.conversation_id = None
+    chat.send("hello")
+    assert chat.conversation_id == next_id
+    assert "old-text" not in str(model.seen)
 
 
 def test_deleted_conversation_id_is_not_given_out_again(chat):
@@ -462,21 +527,269 @@ def test_deleted_conversation_id_is_not_given_out_again(chat):
     assert chat.conversation_id > first
 
 
-def test_reply_finishing_after_delete_leaves_nothing_behind(chat, model):
-    class DeletingModel(ScriptedModel):
-        def _generate(self, *args, **kwargs):
-            with SessionLocal() as db:
-                conversation = db.query(Conversation).one_or_none()
-                if conversation is not None:
-                    chat.conversation_id = conversation.id
-                    ChatCRUD.delete_conversation(db, conversation.id, chat.user_id)
-            return super()._generate(*args, **kwargs)
+def delete_newest(chat):
+    with SessionLocal() as db:
+        chat.conversation_id = db.query(Conversation).order_by(Conversation.id.desc()).first().id
+        assert ChatCRUD.delete_conversation(db, chat.conversation_id, chat.user_id)
 
-    fake = DeletingModel(script=[[append_line("c1", "a.log")]])
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(importlib.import_module("app.ai.graph.agent"), "get_llm", lambda **kwargs: fake)
-        events = chat.send()
-    assert len(pick(events, "action_call")) == 1  # The reply carried on after the delete.
-    assert pick(events, "approval_required") == []
-    assert chat.conversation_id is not None
+
+@pytest.mark.parametrize("step", ["finished", RuntimeError("offline"), [append_line("c1", "a.log")]],
+                         ids=["reply", "error", "card"])
+@pytest.mark.parametrize("mode", ["standard", "agent"])
+def test_reply_finishing_after_delete_leaves_nothing_behind(chat, monkeypatch, mode, step):
+    fake = use_model(monkeypatch, HookedModel(script=[step], hook=lambda: delete_newest(chat)))
+    response = chat.post(mode=mode)
+    assert response.status_code == 200 and len(fake.seen) == 1
+    assert "approval_required" not in response.text
     assert stored(chat.conversation_id) == [0, 0, 0, 0]
+    with SessionLocal() as db:
+        assert db.query(Message).count() == 0
+
+
+@pytest.mark.parametrize("same_user", [True, False])
+@pytest.mark.parametrize("mode,step", [
+    ("standard", "old-reply"), ("agent", "old-reply"), ("agent", [append_line("c1", "old-reply.log")]),
+], ids=["standard", "agent", "card"])
+def test_reply_never_reaches_a_conversation_that_took_over_its_id(
+    chat, registered, monkeypatch, mode, step, same_user
+):
+    owner, headers = (chat.user_id, chat.headers)
+    if not same_user:
+        data, headers = registered("bob@example.com")
+        owner = data["user"]["id"]
+
+    def replace():
+        delete_newest(chat)
+        with SessionLocal() as db:
+            db.add(Conversation(id=chat.conversation_id, user_id=owner, title="New"))
+            db.commit()
+
+    fake = use_model(monkeypatch, HookedModel(script=[step], hook=replace))
+    assert chat.post("I prefer old-question in Python", mode).status_code == 200
+    replacement = Session(chat.client, headers, owner)
+    replacement.conversation_id = chat.conversation_id
+    history = f"/chat/{chat.conversation_id}/history"
+    assert chat.client.get(history, headers=headers).json() == []
+    assert replacement.pending() is None
+    assert stored(chat.conversation_id) == [0, 0, 0, 0]
+    with SessionLocal() as db:
+        assert db.query(UserMemory).filter_by(source_conversation_id=chat.conversation_id).count() == 0
+
+    fake.seen.clear()
+    replacement.send("hello")
+    assert "old-" not in str(fake.seen)
+
+
+def test_conversation_deleted_while_a_message_is_accepted_is_not_found(chat, monkeypatch):
+    chat.send()
+    reserve = TokenUsageCRUD.reserve
+
+    def reserve_then_delete(*args, **kwargs):
+        reservation = reserve(*args, **kwargs)
+        delete_newest(chat)
+        return reservation
+
+    monkeypatch.setattr(TokenUsageCRUD, "reserve", staticmethod(reserve_then_delete))
+    response = chat.post("too late")
+    assert (response.status_code, response.json()["detail"]) == (404, "Conversation not found")
+    with SessionLocal() as db:
+        assert db.query(QuotaReservation).filter_by(status="pending").count() == 0
+
+
+def test_conversation_deleted_while_a_card_is_decided_is_refused(chat, model, workspace, monkeypatch):
+    model.script = [[append_line("c1", "a.log")]]
+    card = chat.card()
+    monkeypatch.setattr("app.services.chat.prompt_bound", lambda *args: delete_newest(chat) or 100)
+    assert chat.decide(card).status_code in (404, 409)
+    assert runs(workspace, "a.log") == 0
+
+
+def test_parallel_delete_and_message_give_clear_answers(chat, monkeypatch):
+    for attempt in range(12):
+        chat.conversation_id = None
+        chat.send()
+        refill(chat)
+        use_model(monkeypatch, HookedModel(script=[[append_line("c1", "a.log")]], hook=lambda: time.sleep(0.02)))
+        with ThreadPoolExecutor(2) as pool:
+            message = pool.submit(chat.post)
+            time.sleep(attempt * 0.004)
+            assert delete(chat, chat.conversation_id) == 204
+            assert message.result().status_code in (200, 404)
+        assert stored(chat.conversation_id) == [0, 0, 0, 0]
+
+
+# Races between decisions and messages
+
+
+def test_mixed_simultaneous_decisions_accept_exactly_one(chat, model, workspace):
+    for attempt in range(6):
+        refill(chat)
+        name = f"{attempt}.log"
+        model.script = [[append_line("c1", name)]]
+        card = chat.card()
+        barrier = Barrier(3)
+
+        def decide(decision):
+            barrier.wait(timeout=10)
+            return decision, chat.decide(card, decision).status_code
+
+        with ThreadPoolExecutor(3) as pool:
+            results = list(pool.map(decide, ["approve", "approve", "reject"]))
+        assert sorted(status for _, status in results) == [200, 409, 409]
+        accepted = next(decision for decision, status in results if status == 200)
+        assert runs(workspace, name) == (accepted == "approve")
+
+
+def test_approval_racing_a_new_message(chat, strict, workspace):
+    for attempt in range(8):
+        refill(chat)
+        name = f"{attempt}.log"
+        strict.script = [[append_line(f"c{attempt}", name)]]
+        card = chat.card()
+        barrier = Barrier(2)
+
+        def run(action):
+            barrier.wait(timeout=10)
+            return action().status_code
+
+        with ThreadPoolExecutor(2) as pool:
+            approval = pool.submit(run, lambda: chat.decide(card))
+            message = pool.submit(run, lambda: chat.post("something else"))
+            approved, sent = approval.result(), message.result()
+        assert approved in (200, 409) and sent == 200
+        assert runs(workspace, name) <= (approved == 200)
+        assert chat.decide(card).status_code == 409
+        refill(chat)
+        assert pick(chat.send("and then?"), "error") == []
+
+
+# History sent to the provider
+
+
+@pytest.mark.parametrize("mode", ["agent", "standard"])
+def test_conversation_continues_after_an_ignored_card(chat, strict, workspace, mode):
+    strict.script = [[append_line("c1", "a.log")]]
+    chat.card()
+    strict.seen.clear()
+    response = chat.post("something else", mode)
+    assert "AI generation failed" not in response.text
+    assert "action_result" not in response.text  # The note is history, not a step of this turn.
+    prompt = strict.seen[0]
+    position = next(i for i, m in enumerate(prompt) if getattr(m, "tool_calls", None))
+    note = prompt[position + 1]
+    assert note.tool_call_id == "c1" and "not run" in note.content.lower() and "moved on" in note.content
+    for number in range(12):
+        refill(chat)
+        assert pick(chat.send(f"message {number}"), "error") == []
+    assert runs(workspace, "a.log") == 0
+
+
+def test_window_keeps_tool_calls_with_their_results(chat, strict, workspace):
+    (workspace / "n.txt").write_text("text")
+    for turn in range(6):
+        refill(chat)
+        strict.script = [
+            [call(f"t{turn}s{step}c{n}", "read_workspace_file", path="n.txt") for n in range(1 + step % 3)]
+            for step in range(turn + 1)
+        ]
+        assert pick(chat.send(f"turn {turn}"), "error") == []
+    assert max(len(prompt) for prompt in strict.seen) <= 11  # Ten messages and the system prompt.
+
+
+def test_a_reply_larger_than_the_window_stays_whole(chat, strict, workspace):
+    (workspace / "n.txt").write_text("text")
+    strict.script = [[call(f"c{n}", "read_workspace_file", path="n.txt") for n in range(14)]]
+    assert pick(chat.send(), "error") == []
+    assert sum(m.type == "tool" for m in strict.seen[-1]) == 14
+
+
+def test_conversation_already_holding_an_unanswered_call_recovers(chat, strict):
+    from app.ai.graph.agent import agent
+
+    strict.script = [[append_line("c1", "a.log")]]
+    chat.card()
+    with SessionLocal() as db:
+        config = {"configurable": {"thread_id": db.get(Conversation, chat.conversation_id).thread_id}}
+        db.query(AgentApproval).update({"status": "superseded"})
+        db.commit()
+    agent.update_state(config, {"messages": [HumanMessage("sent on an older release")]}, as_node="chatbot")
+    strict.seen.clear()
+    assert pick(chat.send("hello"), "error") == []
+    note = next(m for m in strict.seen[0] if m.type == "tool")
+    assert "No result was recorded" in note.content
+
+
+def test_conversation_recovers_after_a_malformed_call(chat, monkeypatch):
+    class Malformed(StrictModel):
+        def _generate(self, *args, **kwargs):
+            result = super()._generate(*args, **kwargs)
+            if len(self.seen) == 1:
+                result.generations[0].message = AIMessage(content="Let me look.", invalid_tool_calls=[
+                    {"name": "read_workspace_file", "args": "{", "id": "c1", "error": "bad", "type": "invalid_tool_call"}])
+            return result
+
+    use_model(monkeypatch, Malformed())
+    chat.send()
+    assert pick(chat.send("again"), "error") == []
+
+
+def test_provider_messages_pairs_repeated_and_misplaced_results():
+    from app.ai.graph.history import provider_messages
+
+    def ai(*ids):
+        return AIMessage(content="", tool_calls=[call(i, "read_workspace_file") for i in ids])
+
+    def tool(call_id, content):
+        return ToolMessage(content=content, tool_call_id=call_id)
+
+    messages = [
+        tool("x", "orphan"), ai("c1", "c2"), HumanMessage("aside"), tool("c2", "two"), tool("c1", "one"),
+        ai("c1"), tool("c1", "again"), tool("c1", "extra"), HumanMessage("end"),
+    ]
+    result = provider_messages(messages, 10)
+    assert [m.content for m in result] == ["", "one", "two", "aside", "", "again", "end"]
+    assert [m.content for m in provider_messages(messages, 2)] == ["end"]
+    assert [m.content for m in provider_messages(messages, 3)] == ["", "again", "end"]
+
+
+# Upgrading a database from an older release
+
+
+def test_open_card_survives_the_upgrade_and_runs_once(chat, model, workspace):
+    model.script = [[append_line("c1", "a.log")]]
+    card = chat.card()
+    downgrade_conversations(engine)
+    migrate(engine)
+    migrate(engine)
+    assert chat.pending()["actionId"] == card["actionId"]
+    parse(chat.decide(card))
+    assert chat.decide(card).status_code == 409
+    assert runs(workspace, "a.log") == 1
+
+
+def test_deleted_id_is_not_given_out_again_after_the_upgrade(chat):
+    chat.send()
+    downgrade_conversations(engine)
+    migrate(engine)
+    chat.conversation_id = None
+    chat.send()
+    newest = chat.conversation_id
+    assert delete(chat, newest) == 204
+    chat.conversation_id = None
+    chat.send()
+    assert chat.conversation_id > newest
+
+
+def test_conversation_without_identity_is_refused_until_migrated(chat, model):
+    """An older release running after a rollback writes rows without a thread id."""
+    model.script = [[append_line("c1", "a.log")]]
+    card = chat.card()
+    with SessionLocal() as db:
+        db.query(Conversation).update({"thread_id": None})
+        db.commit()
+    model.seen.clear()
+    assert chat.post().status_code == 503
+    assert chat.decide(card).status_code == 503
+    assert model.seen == []
+    migrate(engine)
+    assert pick(chat.send(), "error") == []

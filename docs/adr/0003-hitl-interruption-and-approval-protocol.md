@@ -12,7 +12,8 @@ Reconciliation against the shipped v1 implementation:
 - **Resumption (`backend/app/api/routes/chat.py`)**: `POST /chat/approval` accepts `ApprovalDecisionRequest` (`actionId`, `decision`: `approve` | `modify` | `reject`, optional `modifiedParams`, optional `feedback`), verifies `user_id` ownership, rejects any other decision with `422`, rejects a used approval or one that is not the action the conversation is waiting on with `409`, claims the approval so its action runs at most once, reserves token quota against the checkpointed message bound, and streams resumed execution.
 - **One gated action per reply (`backend/app/ai/graph/agent.py`)**: Tool calls in one model reply share a graph node, and resuming re-runs that node. If a reply holds several calls and any needs approval, none runs and the model is asked to issue them one at a time. Replies with only read-only calls still run together.
 - **Edits apply to the file that was shown (`backend/app/ai/tools/workspace.py`)**: The checkpoint records the path and content hash behind the card. If the file has since changed, appeared or disappeared, the edit is refused and the file is left as it is. A path changed by the user in `modify` must not already exist.
-- **Deletion (`backend/app/db/crud_chat.py`)**: Deleting a conversation also deletes its checkpoints and approvals.
+- **Ignored cards (`backend/app/ai/graph/history.py`)**: A new message retires an open card and records that its action was not run. History sent to a provider always keeps a tool call together with its results, also when it is shortened.
+- **Deletion (`backend/app/db/crud_chat.py`)**: Deleting a conversation also deletes its checkpoints and approvals. A reply still running then is discarded: its work is tied to `conversations.thread_id`, which is never reused, and not only to the conversation id.
 
 ---
 

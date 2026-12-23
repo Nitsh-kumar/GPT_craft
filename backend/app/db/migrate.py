@@ -5,6 +5,7 @@ No quota is reset on subsequent runs. Legacy tables are retained for rollback.
 """
 from datetime import datetime, time, timedelta
 from sqlalchemy import DDL, func, inspect, select, text
+from sqlalchemy.schema import CreateIndex, CreateTable
 from app.ai.llm import PLAN_QUOTAS
 from app.db.base import Base
 from app.db.models import (
@@ -55,6 +56,80 @@ def rls_enable_statements(dialect) -> list[str]:
     ]
 
 
+# Older releases kept a conversation's checkpoints under its id. Keeping that value for
+# existing conversations leaves their saved state, including open approvals, reachable.
+FILL_THREAD_IDS = "UPDATE conversations SET thread_id = CAST(id AS VARCHAR) WHERE thread_id IS NULL"
+
+
+def _upgrade_postgres_conversations(bind) -> None:
+    with bind.begin() as conn:
+        conn.execute(text("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS thread_id VARCHAR"))
+        conn.execute(text(FILL_THREAD_IDS))
+        for index in Conversation.__table__.indexes:
+            conn.execute(CreateIndex(index, if_not_exists=True))
+
+
+def _rebuild_sqlite_conversations(cursor, dialect) -> None:
+    """Copy conversations into a table that never reuses ids. Runs inside a transaction."""
+    old_columns = [row[1] for row in cursor.execute("PRAGMA table_info(conversations)").fetchall()]
+    unknown = set(old_columns) - set(Conversation.__table__.columns.keys())
+    if unknown:
+        raise RuntimeError(f"conversations has unexpected columns: {', '.join(sorted(unknown))}")
+    dependents = cursor.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name = 'conversations' "
+        "AND type IN ('index', 'trigger') AND sql IS NOT NULL").fetchall()
+    violations = set(cursor.execute("PRAGMA foreign_key_check").fetchall())
+    rows = cursor.execute("SELECT count(*) FROM conversations").fetchone()
+    # State left by a conversation deleted earlier also marks its id as used.
+    used = [n for (n,) in cursor.execute("SELECT id FROM conversations").fetchall()]
+    for model in (AgentCheckpoint, AgentCheckpointBlob, AgentCheckpointWrite):
+        threads = cursor.execute(f"SELECT DISTINCT thread_id FROM {model.__tablename__}").fetchall()
+        used += [int(t) for (t,) in threads if t.isascii() and t.isdigit() and len(t) < 18]
+
+    create = str(CreateTable(Conversation.__table__).compile(dialect=dialect))
+    cursor.execute(create.replace("CREATE TABLE conversations", "CREATE TABLE conversations_new", 1))
+    names = ", ".join(old_columns)
+    cursor.execute(f"INSERT INTO conversations_new ({names}) SELECT {names} FROM conversations")
+    used += [n for (n,) in cursor.execute(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'conversations'").fetchall()]
+    cursor.execute("DROP TABLE conversations")
+    cursor.execute("ALTER TABLE conversations_new RENAME TO conversations")
+    for (sql,) in dependents:
+        cursor.execute(sql)
+    cursor.execute("DELETE FROM sqlite_sequence WHERE name IN ('conversations', 'conversations_new')")
+    cursor.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('conversations', ?)", (max(used, default=0),))
+    if (cursor.execute("SELECT count(*) FROM conversations").fetchone() != rows
+            or set(cursor.execute("PRAGMA foreign_key_check").fetchall()) != violations):
+        raise RuntimeError("conversations could not be copied completely")
+
+
+def _upgrade_sqlite_conversations(bind) -> None:
+    """Follow SQLite's documented table rebuild: all of it is applied, or none of it."""
+    connection = bind.raw_connection()
+    try:
+        # Take over transaction control: the driver would otherwise start its own, and
+        # foreign keys can only be switched off outside a transaction.
+        connection.driver_connection.isolation_level = None
+        cursor = connection.driver_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys = OFF")
+        cursor.execute("BEGIN IMMEDIATE")
+        try:
+            sql = cursor.execute("SELECT sql FROM sqlite_master WHERE name = 'conversations'").fetchone()[0]
+            columns = {row[1] for row in cursor.execute("PRAGMA table_info(conversations)").fetchall()}
+            if "AUTOINCREMENT" not in sql.upper() or "thread_id" not in columns:
+                _rebuild_sqlite_conversations(cursor, bind.dialect)
+            cursor.execute(FILL_THREAD_IDS)
+            for index in Conversation.__table__.indexes:
+                cursor.execute(str(CreateIndex(index, if_not_exists=True).compile(dialect=bind.dialect)))
+            cursor.execute("COMMIT")
+        except BaseException:
+            if connection.driver_connection.in_transaction:
+                cursor.execute("ROLLBACK")
+            raise
+    finally:
+        connection.invalidate()  # Never return a connection without foreign keys to the pool.
+
+
 def migrate(bind=engine):
     Base.metadata.create_all(bind)
     inspector = inspect(bind)
@@ -62,6 +137,10 @@ def migrate(bind=engine):
     if "model_used" not in approval_columns:
         with bind.begin() as conn:
             conn.execute(text("ALTER TABLE agent_approvals ADD COLUMN model_used VARCHAR"))
+    if bind.dialect.name == "postgresql":
+        _upgrade_postgres_conversations(bind)
+    else:
+        _upgrade_sqlite_conversations(bind)
     with SessionLocal(bind=bind) as db:
         if bind.dialect.name == "postgresql":  # SQLite has no roles or row security.
             # These tables are internal to the privileged backend, never browser

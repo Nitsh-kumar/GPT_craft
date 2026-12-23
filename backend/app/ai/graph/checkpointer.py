@@ -301,7 +301,7 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
 
     def delete_thread(self, thread_id: str) -> None:
         with self.session_factory() as db:
-            delete_checkpoints(db, thread_id)
+            delete_checkpoints(db, str(thread_id))
             db.commit()
 
     def get_next_version(self, current: str | None, channel: None) -> str:

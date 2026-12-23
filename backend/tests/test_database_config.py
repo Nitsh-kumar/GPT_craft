@@ -6,9 +6,9 @@ from sqlalchemy.exc import IntegrityError
 from app.core.config import Settings
 from app.db.base import Base
 from app.db.migrate import migrate
-from app.db.models import Conversation, Plans
+from app.db.models import AgentCheckpointBlob, Conversation, Message, Plans, User
 from app.db.session import build_engine, engine
-from tests.database import isolated_database_url, postgres_only
+from tests.database import downgrade_conversations, isolated_database_url, postgres_only
 
 
 def test_database_required_even_in_debug(monkeypatch):
@@ -90,3 +90,93 @@ def test_sqlite_migration_creates_and_upgrades_a_file(sqlite_file):
     assert "model_used" in {c["name"] for c in inspect(sqlite_file).get_columns("agent_approvals")}
     with sqlite_file.connect() as conn:
         assert conn.scalar(Plans.__table__.select().with_only_columns(Plans.description).where(Plans.id == 1)) == "Edited"
+
+
+@pytest.fixture
+def older_sqlite_file(sqlite_file):
+    """A file from a release that could give a deleted conversation's id to a new one."""
+    migrate(sqlite_file)
+    with sqlite_file.begin() as conn:
+        conn.execute(User.__table__.insert().values(id=1, name="Al", email="al@example.com", plan_id=1))
+        for number in (1, 2, 5):
+            conn.execute(Conversation.__table__.insert().values(
+                id=number, user_id=1, title=f"Chat {number}", thread_id=str(number)))
+            conn.execute(Message.__table__.insert().values(conversation_id=number, role="user", content=f"m{number}"))
+    downgrade_conversations(sqlite_file)
+    with sqlite_file.begin() as conn:
+        conn.execute(text("CREATE INDEX custom_title ON conversations (title)"))
+    return sqlite_file
+
+
+def snapshot(sqlite_engine):
+    with sqlite_engine.connect() as conn:
+        return {
+            "rows": conn.execute(text(
+                "SELECT id, user_id, title, created_at, updated_at FROM conversations ORDER BY id")).all(),
+            "messages": conn.execute(text("SELECT * FROM messages ORDER BY id")).all(),
+            "schema": conn.execute(text("SELECT type, name, sql FROM sqlite_master ORDER BY name")).all(),
+        }
+
+
+def test_older_sqlite_file_stops_reusing_ids_without_losing_anything(older_sqlite_file):
+    before = snapshot(older_sqlite_file)
+    migrate(older_sqlite_file)
+    after = snapshot(older_sqlite_file)
+    assert (after["rows"], after["messages"]) == (before["rows"], before["messages"])
+    migrate(older_sqlite_file)
+    assert snapshot(older_sqlite_file) == after
+
+    schema = inspect(older_sqlite_file)
+    assert {"custom_title", "ix_conversations_id"} <= {i["name"] for i in schema.get_indexes("conversations")}
+    assert [f["referred_table"] for f in schema.get_foreign_keys("conversations")] == ["users"]
+    for table in ("messages", "agent_approvals", "user_memories"):
+        assert "conversations" in {f["referred_table"] for f in schema.get_foreign_keys(table)}
+    with older_sqlite_file.connect() as conn:
+        assert conn.execute(text("PRAGMA foreign_key_check")).all() == []
+        assert conn.scalar(text("PRAGMA foreign_keys")) == 1
+        conn.execute(text("DELETE FROM messages WHERE conversation_id = 5"))
+        conn.execute(text("DELETE FROM conversations WHERE id = 5"))
+        new = conn.execute(Conversation.__table__.insert().values(user_id=1, title="New", thread_id="t"))
+        assert new.inserted_primary_key[0] == 6
+        with pytest.raises(IntegrityError):
+            conn.execute(Conversation.__table__.insert().values(user_id=999, title="No such user", thread_id="u"))
+
+
+def test_id_deleted_before_the_upgrade_is_not_reused_while_its_state_remains(older_sqlite_file):
+    with older_sqlite_file.begin() as conn:
+        conn.execute(AgentCheckpointBlob.__table__.insert().values(
+            thread_id="9", checkpoint_ns="", channel="messages", version="1", blob_type="empty"))
+    migrate(older_sqlite_file)
+    with older_sqlite_file.begin() as conn:
+        new = conn.execute(Conversation.__table__.insert().values(user_id=1, title="New", thread_id="t"))
+        assert new.inserted_primary_key[0] == 10
+
+
+def test_interrupted_sqlite_upgrade_changes_nothing_and_can_be_repeated(older_sqlite_file):
+    before = snapshot(older_sqlite_file)
+    with older_sqlite_file.begin() as conn:  # Makes the last step, the rename, fail.
+        conn.execute(text("CREATE VIEW broken AS SELECT missing FROM conversations"))
+    with pytest.raises(Exception, match="broken"):
+        migrate(older_sqlite_file)
+    with older_sqlite_file.begin() as conn:
+        assert conn.scalar(text("PRAGMA foreign_keys")) == 1
+        conn.execute(text("DROP VIEW broken"))
+    assert snapshot(older_sqlite_file) == before
+    migrate(older_sqlite_file)
+    assert snapshot(older_sqlite_file)["rows"] == before["rows"]
+
+
+def test_upgrade_remembers_ids_already_used_by_a_file_that_counts_them(sqlite_file):
+    migrate(sqlite_file)
+    with sqlite_file.begin() as conn:
+        conn.execute(User.__table__.insert().values(id=1, name="Al", email="al@example.com", plan_id=1))
+        conn.execute(Conversation.__table__.insert().values(id=7, user_id=1, title="Old", thread_id="7"))
+        conn.execute(text("DELETE FROM conversations"))
+        conn.execute(text("DROP INDEX ix_conversations_thread_id"))
+        create = conn.scalar(text("SELECT sql FROM sqlite_master WHERE name = 'conversations'"))
+        assert "AUTOINCREMENT" in create
+        conn.execute(text("ALTER TABLE conversations DROP COLUMN thread_id"))
+    migrate(sqlite_file)
+    with sqlite_file.begin() as conn:
+        new = conn.execute(Conversation.__table__.insert().values(user_id=1, title="New", thread_id="t"))
+        assert new.inserted_primary_key[0] == 8

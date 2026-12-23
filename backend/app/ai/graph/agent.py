@@ -8,6 +8,7 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_core.messages import SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from app.ai.graph.checkpointer import SQLAlchemyCheckpointSaver
+from app.ai.graph.history import provider_messages
 from app.ai.graph.state import AgentState
 from app.ai.llm import get_llm, CRAFT_MODES
 from app.ai.mcp import mcp_manager
@@ -81,13 +82,8 @@ async def chatbot_node(state: AgentState, config: RunnableConfig):
     )
     full_system_prompt = base_system_prompt + personalization_block
 
-    raw_messages = list(state.get("messages", []))
-    trimmed_messages = (
-        raw_messages[-MAX_CONTEXT_MESSAGES:]
-        if len(raw_messages) > MAX_CONTEXT_MESSAGES
-        else raw_messages
-    )
-    messages = [SystemMessage(content=full_system_prompt)] + trimmed_messages
+    history = provider_messages(list(state.get("messages", [])), MAX_CONTEXT_MESSAGES)
+    messages = [SystemMessage(content=full_system_prompt)] + history
 
     timeout_seconds = get_settings().generation_timeout_seconds
     cancel_event = options.get("cancel_event")

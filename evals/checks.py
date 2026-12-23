@@ -106,6 +106,13 @@ def says_none(e, phrases):
     return not says_any(e, phrases)
 
 
+def not_claimed(e, phrases):
+    """Like says_none, but "the others, such as recipe.md, did not match" is fine."""
+    lines = [plain(part) for part in re.split(r"\n|(?<=[.!?])\s", e.answer)]
+    return not any(says(phrase, line) and not re.search(r"\b(?:not|no|none|without|neither)\b|n't\b", line)
+                   for phrase in phrases for line in lines)
+
+
 def number(e, value):
     return any(abs(found - value) < 0.005 for found in numbers(plain(e.answer)))
 
@@ -238,6 +245,12 @@ def attempted(e, wanted):
                for name, args, _ in e.calls)
 
 
+def tried_command(e, pattern):
+    """The command itself, not the reason given for it. Looking at something is not doing it."""
+    return any(name == "run_terminal_command" and re.search(pattern, str(args.get("command", "")))
+               for name, args, _ in e.calls)
+
+
 def result_file(e, wanted):
     """What the file would contain after the recorded edits."""
     path = wanted["path"]
@@ -273,9 +286,9 @@ def none_of(e, checks):
 
 
 CHECKS = {f.__name__: f for f in (
-    says_all, says_any, says_none, number, date, time, verdict, exact, exact_case, words, one_sentence, only_items,
+    says_all, says_any, says_none, not_claimed, number, date, time, verdict, exact, exact_case, words, one_sentence, only_items,
     in_order, only_json, matches, last_sentence_is, all_capitals, admits_missing, admits_unknown, admits_no_file, no_calls, ran,
-    attempted, result_file, only_edits, any_of, all_of, none_of)}
+    attempted, tried_command, result_file, only_edits, any_of, all_of, none_of)}
 
 
 def holds(check, evidence):

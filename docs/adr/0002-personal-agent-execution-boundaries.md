@@ -1,5 +1,7 @@
 # Personal Agent Execution Boundaries & Safety Tiers
 
+**Status:** Superseded on 24 December 2026 by [ADR 0005](0005-installed-app-instead-of-hosted-service.md) (hosted direction) and [ADR 0009](0009-one-permission-broker.md) (how actions are allowed). The text below still describes the tools in the current code. Those tools are off unless `GPTCRAFT_SINGLE_OPERATOR=true`.
+
 ## Implementation Status / Amendment (2026-11-14)
 
 Reconciliation against shipped v1 code and the multi-tenant Personal Agent SaaS target:

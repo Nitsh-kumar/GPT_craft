@@ -1,5 +1,7 @@
 # Shared Agent Studio execution
 
+**Status:** Superseded on 24 December 2026 by [ADR 0005](0005-installed-app-instead-of-hosted-service.md) and [ADR 0009](0009-one-permission-broker.md). It was a proposal and was never accepted or built. Only its default-off setting exists: shared installations must still leave `GPTCRAFT_SINGLE_OPERATOR` unset or false.
+
 **Status — Proposed for [#38](https://github.com/Nitsh-kumar/GPT_craft/issues/38).** The local branch implements the default-off host gate only. This proposal requires operator review before selecting a runtime for shared hosting.
 
 ## Current boundary

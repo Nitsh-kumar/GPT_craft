@@ -1,5 +1,7 @@
 # Human-In-The-Loop (HITL) Interruption & Approval Protocol
 
+**Status:** Superseded for the desktop app on 24 December 2026 by [ADR 0009](0009-one-permission-broker.md), which is not built yet. The text below still describes the approvals in the current code and in the hosted version.
+
 ## Implementation Status / Amendment (2026-11-14)
 
 Reconciliation against the shipped v1 implementation:

@@ -1,4 +1,4 @@
-"""SQLAlchemy ORM-backed LangGraph checkpoint saver (PostgreSQL)."""
+"""SQLAlchemy ORM-backed LangGraph checkpoint saver (SQLite & PostgreSQL)."""
 from __future__ import annotations
 
 import asyncio
@@ -19,8 +19,9 @@ from langgraph.checkpoint.base import (
     get_checkpoint_metadata,
     writes_sort_key,
 )
-from sqlalchemy import delete, select
+from sqlalchemy import select
 
+from app.db.crud_chat import delete_checkpoints
 from app.db.crud_token import insert_once
 from app.db.models import AgentCheckpoint, AgentCheckpointBlob, AgentCheckpointWrite
 from app.db.session import SessionLocal
@@ -299,17 +300,8 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
             db.commit()
 
     def delete_thread(self, thread_id: str) -> None:
-        tid = str(thread_id)
         with self.session_factory() as db:
-            db.execute(
-                delete(AgentCheckpointWrite).where(AgentCheckpointWrite.thread_id == tid)
-            )
-            db.execute(
-                delete(AgentCheckpointBlob).where(AgentCheckpointBlob.thread_id == tid)
-            )
-            db.execute(
-                delete(AgentCheckpoint).where(AgentCheckpoint.thread_id == tid)
-            )
+            delete_checkpoints(db, thread_id)
             db.commit()
 
     def get_next_version(self, current: str | None, channel: None) -> str:

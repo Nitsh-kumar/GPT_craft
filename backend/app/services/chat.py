@@ -11,7 +11,7 @@ from uuid import uuid4
 import anyio
 from fastapi import HTTPException
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langgraph.types import Command
+from langgraph.types import Command, Interrupt
 from starlette.concurrency import run_in_threadpool
 
 from app.ai.graph.agent import agent
@@ -49,6 +49,7 @@ class PreparedApproval:
     action_id: str
     tool_name: str
     decision: str
+    interrupt_id: str
     resume_payload: dict
     model: str
     tier: str
@@ -78,12 +79,12 @@ def prompt_bound(messages, mode, user_instructions="", relevant_memories=None):
     )
 
 
-def _extract_interrupt(config: dict) -> Optional[dict]:
-    state = agent.get_state(config)
-    for task in getattr(state, "tasks", []):
-        for intr in getattr(task, "interrupts", []):
-            if getattr(intr, "value", None):
-                return intr.value
+def _current_interrupt(state) -> Optional[Interrupt]:
+    """Return the action the conversation's latest checkpoint is waiting on."""
+    for task in state.tasks:
+        for intr in task.interrupts:
+            if isinstance(intr.value, dict):
+                return intr
     return None
 
 
@@ -101,7 +102,7 @@ def _persist_approval(
     diff = interrupt_item.get("diff", "")
 
     with SessionLocal() as db:
-        ChatCRUD.create_or_update_approval(
+        ChatCRUD.create_approval(
             db=db,
             action_id=action_id,
             conversation_id=conversation_id,
@@ -195,6 +196,8 @@ class ChatService:
                     message[:30] + ("..." if len(message) > 30 else ""),
                 )
                 conversation_id = conversation.id
+            # A new message moves the conversation past any card still open.
+            ChatCRUD.supersede_approvals(db, conversation_id)
             ChatCRUD.add_message(db, conversation_id, "user", message)
             db.commit()
         except Exception:
@@ -228,10 +231,15 @@ class ChatService:
         if not approval:
             raise HTTPException(404, "Approval request not found or unauthorized.")
         if approval.status != "pending":
-            raise HTTPException(409, f"Approval request is already {approval.status}.")
+            raise HTTPException(409, "This approval request was already used or is no longer current.")
 
-        model = resolve_model(user_tier, approval.model_used)
         state = agent.get_state({"configurable": {"thread_id": str(approval.conversation_id)}})
+        current = _current_interrupt(state)
+        if current is None or current.value.get("actionId") != action_id:
+            ChatCRUD.claim_approval(db, action_id, "superseded")
+            db.commit()
+            raise HTTPException(409, "This approval request was already used or is no longer current.")
+        model = resolve_model(user_tier, approval.model_used)
         state_values = getattr(state, "values", None) or {}
         messages = list(state_values.get("messages") or [])
         if not messages:
@@ -261,25 +269,22 @@ class ChatService:
             user_instructions or "",
             relevant_memories or [],
         ) + resume_extra
-        reservation = TokenUsageCRUD.reserve(
-            db,
-            user_id,
-            user_tier,
-            bound,
-            str(uuid4()),
-        )
+        # One transaction: reserve() commits the claim with the reservation, or rolls
+        # both back so the card stays open when the quota does not allow it.
         try:
-            ChatCRUD.resolve_approval(db, action_id, decision=decision, feedback=feedback)
-            db.commit()
+            if not ChatCRUD.claim_approval(db, action_id, decision, feedback):
+                raise HTTPException(409, "This approval request was already used or is no longer current.")
+            reservation = TokenUsageCRUD.reserve(db, user_id, user_tier, bound, str(uuid4()))
         except Exception:
             db.rollback()
-            TokenUsageCRUD.finish(db, reservation, outcome="failed", tokens_used=0)
             raise
 
         resume_payload = {
             "decision": decision,
             "modifiedParams": modified_params or {},
             "feedback": feedback or "",
+            # What the card was based on, so the tool can detect a later change.
+            "shownFile": current.value.get("shownFile"),
         }
         return PreparedApproval(
             conversation_id=approval.conversation_id,
@@ -288,6 +293,7 @@ class ChatService:
             action_id=action_id,
             tool_name=approval.tool_name,
             decision=decision,
+            interrupt_id=current.id,
             resume_payload=resume_payload,
             model=model,
             tier=user_tier,
@@ -296,7 +302,7 @@ class ChatService:
     @staticmethod
     def _settle(prepared, outcome, tokens_used=None, text=None):
         with SessionLocal() as db:
-            return TokenUsageCRUD.finish(
+            result = TokenUsageCRUD.finish(
                 db,
                 prepared.reservation_id,
                 outcome=outcome,
@@ -310,6 +316,8 @@ class ChatService:
                 if outcome == "succeeded" and text is not None
                 else None,
             )
+            ChatCRUD.purge_if_deleted(db, prepared.conversation_id)
+            return result
 
     @staticmethod
     async def _run_graph_stream(
@@ -434,13 +442,13 @@ class ChatService:
                                 yield {"type": "chunk", "content": content}
 
             if is_agent_mode:
-                interrupt_item = await run_in_threadpool(_extract_interrupt, config)
-                if interrupt_item:
+                current = _current_interrupt(await run_in_threadpool(agent.get_state, config))
+                if current:
                     approval_payload = await run_in_threadpool(
                         _persist_approval,
                         prepared.conversation_id,
                         prepared.user_id,
-                        interrupt_item,
+                        current.value,
                         prepared.model,
                     )
                     result = await run_in_threadpool(
@@ -594,7 +602,9 @@ class ChatService:
         async with aclosing(
             ChatService._run_graph_stream(
                 prepared=prepared,
-                graph_input=Command(resume=prepared.resume_payload),
+                # Addressed by id: if the conversation has since stopped on another
+                # action, this decision does not apply to it.
+                graph_input=Command(resume={prepared.interrupt_id: prepared.resume_payload}),
                 config=config,
                 is_agent_mode=True,
                 approval_fallback={

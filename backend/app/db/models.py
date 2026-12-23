@@ -86,6 +86,8 @@ class UserDailyLimit(Base):
 class Conversation(Base):
     """Conversation database model"""
     __tablename__ = "conversations"
+    # Checkpoints are keyed by conversation id, so SQLite must not reuse one.
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)

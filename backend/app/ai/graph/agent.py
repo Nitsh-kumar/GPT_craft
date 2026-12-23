@@ -5,7 +5,7 @@ from typing import List, Optional
 import httpx
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode, tools_condition
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from app.ai.graph.checkpointer import SQLAlchemyCheckpointSaver
 from app.ai.graph.state import AgentState
@@ -128,9 +128,36 @@ async def chatbot_node(state: AgentState, config: RunnableConfig):
     return {"messages": [response]}
 
 
+def needs_approval(tool) -> bool:
+    """Read the tier from the tool itself; names in the shared table can collide."""
+    if any(tool is builtin for builtin in tools):
+        return not any(tool is builtin for builtin in TIER_1_TOOLS)
+    return (tool.metadata or {}).get("capability_tier") != 1
+
+
 async def tools_node(state: AgentState, config: RunnableConfig):
-    """Execute built-in workspace tools alongside active MCP server tools."""
-    return await ToolNode(get_agent_tools()).ainvoke(state, config=config)
+    """Execute built-in workspace tools alongside active MCP server tools.
+
+    Calls in one reply share this node, and an approval resumes the whole node.
+    A gated call therefore only runs when it is the only call in the reply.
+    """
+    active_tools = get_agent_tools()
+    calls = state["messages"][-1].tool_calls
+    gated = {tool.name for tool in active_tools if needs_approval(tool)}
+    if len(calls) > 1 and any(call["name"] in gated for call in calls):
+        return {"messages": [
+            ToolMessage(
+                content=(
+                    "Error: Nothing was run. This reply contained several tool calls and at least one "
+                    "needs the user's approval. Issue the tool calls one at a time, each in its own reply."
+                ),
+                name=call["name"],
+                tool_call_id=call["id"],
+                status="error",
+            )
+            for call in calls
+        ]}
+    return await ToolNode(active_tools).ainvoke(state, config=config)
 
 
 graph_builder = StateGraph(AgentState)

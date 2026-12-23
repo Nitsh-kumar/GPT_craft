@@ -1,3 +1,5 @@
+import hashlib
+import io
 import os
 import sys
 import difflib
@@ -283,6 +285,40 @@ def _approval_decision(payload: dict) -> dict:
     return {"decision": "reject", "feedback": "Explicit approval required"}
 
 
+def _file_state(resolved: Path, content: Optional[bytes]) -> dict:
+    """Identify the exact file and content that an approval card was based on."""
+    return {
+        "path": str(resolved),
+        "sha256": None if content is None else hashlib.sha256(content).hexdigest(),
+    }
+
+
+def _write_unchanged_file(resolved: Path, content: str, mode: str, shown: object) -> bool:
+    """Write only if the file is still the one that was shown. Returns False otherwise."""
+    data = content.replace("\n", os.linesep).encode("utf-8")
+    if shown == _file_state(resolved, None):
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(resolved, "xb") as f:
+                f.write(data)
+        except FileExistsError:
+            return False
+        return True
+    try:
+        # Compare and write through one handle. If an editor replaces the file in
+        # between, the write reaches the old file and the new one stays intact.
+        with open(resolved, "r+b") as f:
+            if shown != _file_state(resolved, f.read()):
+                return False
+            if mode != "append":
+                f.seek(0)
+                f.truncate()
+            f.write(data)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 @tool
 def edit_workspace_file(
     path: str,
@@ -304,15 +340,16 @@ def edit_workspace_file(
 
     old_lines = []
     old_content = ""
+    raw = None
     if resolved.exists():
         if not resolved.is_file():
             return f"Error: '{path}' is not a regular file."
         try:
-            with open(resolved, "r", encoding="utf-8", errors="replace") as f:
-                old_lines = f.readlines()
-                old_content = "".join(old_lines)
+            raw = resolved.read_bytes()
+            old_lines = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8", errors="replace").readlines()
+            old_content = "".join(old_lines)
         except Exception as exc:
-            return f"Error reading existing file '{path}': {str(exc)}"
+            return f"Error: Could not read file '{path}': {str(exc)}"
 
     effective_mode = (mode or "write").lower()
     if effective_mode == "append":
@@ -349,6 +386,7 @@ def edit_workspace_file(
         },
         "rationale": rationale,
         "diff": diff_text,
+        "shownFile": _file_state(resolved, raw),
     }
 
     resume_payload = _approval_decision(interrupt_payload)
@@ -367,18 +405,27 @@ def edit_workspace_file(
         final_content = modified_params.get("content", final_content)
         final_mode = str(modified_params.get("mode", final_mode)).lower()
 
+    if not isinstance(final_path, str) or not isinstance(final_content, str):
+        return "Error: The file path and content must be text."
+
     try:
         final_resolved = resolve_workspace_path(final_path)
     except ValueError as exc:
         return f"Error: {str(exc)}"
 
+    shown = resume_payload.get("shownFile")
+    if decision == "modify" and final_resolved != resolved:
+        # The user chose another path. Its content was never shown, so it must be new.
+        shown = _file_state(final_resolved, None)
+
     try:
-        final_resolved.parent.mkdir(parents=True, exist_ok=True)
-        write_flag = "a" if final_mode == "append" else "w"
-        with open(final_resolved, write_flag, encoding="utf-8") as f:
-            f.write(final_content)
+        if not _write_unchanged_file(final_resolved, final_content, final_mode, shown):
+            return (
+                f"Error: '{final_path}' changed after this edit was shown for approval, or already "
+                "exists and was not shown. It was left as it is. Read it again and propose a new edit."
+            )
     except Exception as exc:
-        return f"Error writing to file '{final_path}': {str(exc)}"
+        return f"Error: Could not write file '{final_path}': {str(exc)}"
 
     return f"Successfully updated '{final_path}'."
 

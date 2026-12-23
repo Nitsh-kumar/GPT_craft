@@ -1,5 +1,5 @@
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Optional, List
+from typing import Literal, Optional, List
 from datetime import datetime
 from uuid import UUID
 
@@ -58,7 +58,7 @@ class ModelInfoResponse(BaseModel):
 
 class ApprovalDecisionRequest(BaseModel):
     actionId: str
-    decision: str
+    decision: Literal["approve", "modify", "reject"]
     modifiedParams: Optional[dict] = None
     feedback: Optional[str] = None
 

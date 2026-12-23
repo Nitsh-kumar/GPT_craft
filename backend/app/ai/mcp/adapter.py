@@ -192,6 +192,7 @@ def mcp_tool_to_structured_tool(
         name=name,
         description=description,
         args_schema=args_model,
+        metadata={"capability_tier": resolved_tier},
     )
 
     # Register in GPTCraft tool capability tier map (Tier 2 HITL confirmation by default)

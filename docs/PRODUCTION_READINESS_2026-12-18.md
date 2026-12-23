@@ -1,5 +1,7 @@
 # GPTCraft production readiness review
 
+> **Older record.** It describes the code on its date, and some findings have been fixed since. It was written for the hosted version. For the current state see [project status](PROJECT_STATUS.md), for the direction [ADR 0005](adr/0005-installed-app-instead-of-hosted-service.md).
+
 18 December 2026 · fix/agent-review · local working tree based on e7448a0
 
 **Decision — NO-GO for public multi-tenant production, including a free chat-only launch.** Keep demonstrations restricted to a trusted operator with synthetic data. The most consequential result is that a deleted conversation's messages reached another user's model input in a local SQLite test. The primary PostgreSQL target has a separate gap in database-enforced tenant isolation. Neither paid plans nor shared execution should launch with the first chat release.

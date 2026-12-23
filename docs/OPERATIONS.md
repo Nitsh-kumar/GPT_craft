@@ -1,6 +1,8 @@
 # Operations and verification
 
-This document is the single source of truth for GPTCraft runtime setup, cloud-agnostic self-hosted deployment, pre-deploy database migrations, quota accounting, public HTTP/SSE contracts, verification commands, and optional PaaS adapters.
+This document is the source of truth for setup, contracts, database migration, accounting, checks and deployment.
+
+GPTCraft is becoming an installed desktop app, which has no build or release steps yet ([status](PROJECT_STATUS.md)). Sections about deployment, accounts, quotas and Vercel apply to the **hosted version only**. Commands work on Mac, Windows and Linux unless a section says otherwise.
 
 ## Runtime and installation
 
@@ -8,7 +10,7 @@ Use uv with Python 3.14 (see [`.python-version`](../backend/.python-version)) an
 
 ### Development setup
 
-Run the following from the repo root after configuring `backend/.env`. uv selects Python 3.14 and creates `backend/.venv` on Windows and POSIX.
+Run the following from the repo root after configuring `backend/.env`. uv selects Python 3.14 and creates `backend/.venv`.
 
 ```powershell
 cd backend
@@ -23,7 +25,11 @@ cd frontend
 npm ci
 ```
 
-### Production runtime setup
+### Development in containers
+
+`uv run --no-project --python 3.14 scripts/dev_podman.py up` builds and starts the web app, backend and PostgreSQL in podman. `status`, `open` and `down` manage them, and `--llm-url` connects a model server on this computer. **Known problem:** the web page stays blank because the script sets no Supabase address. The backend works.
+
+### Production runtime setup (hosted version)
 
 Ship `backend/` including [`pyproject.toml`](../backend/pyproject.toml), [`uv.lock`](../backend/uv.lock), and [`.python-version`](../backend/.python-version). From `backend/` run `uv sync --locked --no-dev` to install runtime packages only. Keep `--no-dev` on production `uv run` commands.
 
@@ -31,9 +37,9 @@ Ship `backend/` including [`pyproject.toml`](../backend/pyproject.toml), [`uv.lo
 
 From `backend/` use `uv add <package>` for runtime dependencies or `uv add --dev <package>` for test tools. Use `uv lock --upgrade-package <package>` for targeted upgrades or `uv lock --upgrade` for all compatible upgrades. Review the lockfile changes, run `uv sync --locked` and full-stack verification, then commit both project metadata and lockfile changes. uv records SHA-256 artifact hashes in the lockfile.
 
-## Primary deployment: Cloud-agnostic self-hosted
+## Hosted version: deployment
 
-GPTCraft is designed for cloud-agnostic self-hosted deployment as an operator-hosted multi-tenant Personal Agent SaaS: a FastAPI/Uvicorn ASGI backend, PostgreSQL 16+ with Row-Level Security (RLS), and a built Vite static SPA.
+The hosted version is a FastAPI/Uvicorn backend, PostgreSQL 16+ with Row-Level Security (RLS), and a built Vite single-page app. It is maintained and gets no new features ([ADR 0005](adr/0005-installed-app-instead-of-hosted-service.md)).
 
 ### Topology and reverse proxy
 
@@ -64,12 +70,14 @@ GPTCraft is designed for cloud-agnostic self-hosted deployment as an operator-ho
   - Leave `VITE_API_BASE_URL` unset for same-origin reverse-proxy deployments, or set it to the backend origin when hosted separately.
   - Only public `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` may be exposed in Vite builds; never expose service-role keys or `GROQ_API_KEY`.
 
-### Multi-tenant safety gates
+### Safety gates on shared servers
 
-- **Host workspace tools are dev / single-operator gated**: Built-in tools in [`backend/app/ai/tools/workspace.py`](../backend/app/ai/tools/workspace.py) operate directly on the host filesystem/workspace root (`GPTCRAFT_WORKSPACE_ROOT`). Do **not** expose `agent` mode host workspace execution to untrusted multi-tenant SaaS users until per-user isolated workspace sandboxes are implemented.
-- **Host `stdio` MCP servers are dev / single-operator gated**: [`MCPManager`](../backend/app/ai/mcp/manager.py) spawns local subprocesses for `stdio` entries in [`backend/mcp_servers.json`](../backend/mcp_servers.json). Keep host `stdio` servers disabled in multi-tenant production unless isolated per user; `MCPManager` also automatically refuses to spawn the development mock server (`app.ai.mcp.mock_server`) when `GPTCRAFT_ENV`, `APP_ENV`, `ENVIRONMENT`, or `ENV` is `prod` or `production`.
+- **Host workspace tools are dev / single-operator gated**: Built-in tools in [`backend/app/ai/tools/workspace.py`](../backend/app/ai/tools/workspace.py) operate directly on the host filesystem/workspace root (`GPTCRAFT_WORKSPACE_ROOT`). Do **not** enable them on a shared server. No per-user sandbox exists or is planned.
+- **Host `stdio` MCP servers are dev / single-operator gated**: [`MCPManager`](../backend/app/ai/mcp/manager.py) spawns local subprocesses for `stdio` entries in [`backend/mcp_servers.json`](../backend/mcp_servers.json). Keep them disabled on a shared server; `MCPManager` also automatically refuses to spawn the development mock server (`app.ai.mcp.mock_server`) when `GPTCRAFT_ENV`, `APP_ENV`, `ENVIRONMENT`, or `ENV` is `prod` or `production`.
 
 ## Migration before deployment
+
+Every installation runs the migration command. The maintenance window is for the hosted version.
 
 Application import and startup no longer create tables or seed data. Current schema tables include `plans`, `users`, `oauth_accounts`, `user_daily_limit`, `conversations`, `messages`, `daily_quotas`, `quota_reservations`, `generation_details`, `user_preferences`, `user_memories`, `agent_approvals`, `agent_checkpoints`, `agent_checkpoint_blobs`, and `agent_checkpoint_writes`.
 
@@ -84,7 +92,7 @@ uv run --locked --no-dev python -m app.db.migrate
 - **Conversation identity**: The migration adds `conversations.thread_id`, a value that is never reused and that ties running replies, checkpoints and approvals to one conversation. Agent state saved by an older release was kept under the conversation id, which could be reused, so it is not carried over: messages and history are unchanged, the next reply is given the stored messages as context, and tool results from earlier turns are no longer included. Approvals open at that moment are retired without running and must be requested again. State belonging to conversations that no longer exist is deleted. On SQLite it also rebuilds the `conversations` table once so that ids of deleted conversations are not given out again. The rebuild is a single transaction: if it is interrupted the file is unchanged and the command can be run again. It stops without changes if the table has columns this version does not know. Copy the file first. Simultaneous migrations of one SQLite file wait for each other, using an empty `-migrate` file beside it.
 - **Maintenance window & rollback**: Keep traffic stopped across migration and promotion; mixing old and new accounting code can reset or lose usage. Legacy `user_daily_limit` remains intact for rollback, but on rollback you must stop traffic again and reconcile legacy counters against `daily_quotas` / `quota_reservations` before re-enabling the prior version.
 
-## Accounting policy
+## Accounting policy (hosted version)
 
 Implementation lives in [`backend/app/services/chat.py`](../backend/app/services/chat.py) and [`backend/app/db/crud_token.py`](../backend/app/db/crud_token.py):
 
@@ -101,7 +109,7 @@ Implementation lives in [`backend/app/services/chat.py`](../backend/app/services
 
 ## Contracts
 
-Keep backend Pydantic schemas, route payloads, and TypeScript client types synchronized across [`backend/app/schemas/auth.py`](../backend/app/schemas/auth.py), [`backend/app/schemas/chat.py`](../backend/app/schemas/chat.py), [`backend/app/schemas/memory.py`](../backend/app/schemas/memory.py), and [`frontend/src/types/index.ts`](../frontend/src/types/index.ts). Legacy `CraftMode` values (`standard`, `architect`, `code`, `brainstorm`, `agent`) and `/chat` endpoints are **v1 compatibility identifiers** retained alongside the Personal Agent platform evolution.
+Keep backend Pydantic schemas, route payloads, and TypeScript client types synchronized across [`backend/app/schemas/auth.py`](../backend/app/schemas/auth.py), [`backend/app/schemas/chat.py`](../backend/app/schemas/chat.py), [`backend/app/schemas/memory.py`](../backend/app/schemas/memory.py), and [`frontend/src/types/index.ts`](../frontend/src/types/index.ts). Legacy `CraftMode` values (`standard`, `architect`, `code`, `brainstorm`, `agent`) and `/chat` endpoints are **v1 compatibility identifiers**. The desktop app will not show modes.
 
 ### HTTP and SSE contract table
 
@@ -143,21 +151,25 @@ Each test run creates a separate `gptcraft_test` container, sets `GPTCRAFT_TEST_
 
 PostgreSQL 16 Alpine runs with a 384 MiB memory limit, one CPU, 32 MiB shared buffers and a dynamic localhost port. The app role owns its database without cluster superuser privileges. This remains a local owner setup and does not validate restricted-role tenant isolation. On the isolated GitHub runner, CI also verifies test cleanup, fresh migration, persistence of the seeded plan across a development container restart and a repeated migration.
 
-### Full-stack verification with an existing PostgreSQL server
+### Check command
 
-Create a dedicated PostgreSQL 16+ database such as `gptcraft_test`. Give the test role permission to create schemas there. Set `GPTCRAFT_TEST_DATABASE_URL` in the shell before running pytest or the verification script. Use a direct `postgresql://` connection with a database name ending in `_test` and keep credentials outside Git. The suite creates a unique schema per run, recreates tables inside it, and drops that schema on completion.
+```text
+uv run --no-project --python 3.14 scripts/verify.py
+```
+
+Run it from the repository root after `npm ci` in `frontend/`. [`scripts/verify.py`](../scripts/verify.py) runs the backend tests on SQLite and PostgreSQL, the frontend type check, lint, tests and build, the browser tests, and checks of documents, dependencies, secrets and scripts.
+
+- `--only backend,docs` runs some parts, `--json FILE` saves the result, `--require-postgres` refuses a result without PostgreSQL.
+- Exit code 0 means passed, 1 failed, 2 that a required check could not run. PostgreSQL is optional by default. It uses `GPTCRAFT_TEST_DATABASE_URL` when set, otherwise a temporary podman container.
+- It does not run the harness and session-hook checks below. The older Windows script [`scripts/verify.ps1`](../scripts/verify.ps1) runs those, the backend tests on one database and the frontend checks.
+
+### Using an existing PostgreSQL server
+
+Create a dedicated PostgreSQL 16+ database such as `gptcraft_test`. Give the test role permission to create schemas there. Set `GPTCRAFT_TEST_DATABASE_URL` in the shell before running the tests. Use a direct `postgresql://` connection with a database name ending in `_test` and keep credentials outside Git. The suite creates a unique schema per run, recreates tables inside it, and drops that schema on completion.
 
 ```powershell
 $env:GPTCRAFT_TEST_DATABASE_URL = "postgresql://gptcraft@127.0.0.1:5432/gptcraft_test"
 ```
-
-- **Windows**:
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
-  ```
-  Runs harness drift checks (`scripts/check-harness.ps1`), session-hook checks (`scripts/test-session-hook.ps1`), backend `pytest`, and frontend `npm run test:unit`, `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build` ([`scripts/verify.ps1`](../scripts/verify.ps1)).
-- **POSIX**:
-  From `backend/`, run `uv run --locked python -m pytest -q`. From `frontend/`, run `npm run typecheck`, `npm run lint`, `npm run test:unit`, `npm test`, and `npm run build`.
 
 ### Harness and session-hook checks
 
@@ -184,30 +196,30 @@ On Linux CI, pass `--with-deps chromium`. The Playwright suite starts its own Vi
 
 ### GitHub Actions checks
 
-[`.github/workflows/verify.yml`](../.github/workflows/verify.yml) exposes four required check names:
-- **Backend (postgres)**
-- **Frontend**
-- **Browser contracts**
-- **Windows hook**
+[`.github/workflows/verify.yml`](../.github/workflows/verify.yml) runs these checks:
+- **Backend (postgres)**, **Frontend**, **Browser contracts** and **Windows hook**
+- **Check (Linux)** and **Check (Windows)**: the check command. Windows leaves out the browser tests and PostgreSQL.
+- **Check (macOS)**: the same as Windows. Do not make it a required check, because hosted Mac machines can stay queued for a long time.
+- **Trivy dependency scan**
 
-Require these exact GitHub Actions checks on both `main` and `staging`. Require an up-to-date PR and resolved conversations, block force pushes and deletions, and allow solo development without a second reviewer. Verify runs on PRs, pushes to either branch and manual dispatch. Weekly Dependabot updates for action pins target staging once the configuration reaches main.
+Require all of them except Check (macOS) on both `main` and `staging`. Require an up-to-date PR and resolved conversations, block force pushes and deletions, and allow solo development without a second reviewer. Verify runs on PRs, pushes to either branch and manual dispatch. Weekly Dependabot updates for action pins target staging once the configuration reaches main.
 
-**Trivy dependency scan** checks both lockfiles including development dependencies for fixable high and critical vulnerabilities. Update the Trivy release and Linux archive digest together. Add the check to branch rules only after its first successful hosted run. It also gates Vercel deployment.
+**Trivy dependency scan** checks both lockfiles including development dependencies for fixable high and critical vulnerabilities. Update the Trivy release and Linux archive digest together. Add it to branch rules only after its first successful hosted run. Every check except Check (macOS) also gates Vercel deployment.
 
 ## Branching, staging, and promotion
 
 Development follows a three-tier integration flow (`feature -> staging -> main`):
 
 1. **Feature branches (`feat/...`, `fix/...`)**: Open PRs against `staging`, gated by the `Verify` GitHub Actions workflow.
-2. **Staging soak**: Run full-stack checks (`scripts/verify.ps1`, `scripts/check-harness.ps1`, `scripts/test-session-hook.ps1`) and operator smoke checks on `staging`.
+2. **Staging soak**: Run the check command, the harness checks (`scripts/check-harness.ps1`, `scripts/test-session-hook.ps1`) and operator smoke checks on `staging`.
 3. **Release PR (`staging -> main`)**: Open a release PR after staging soak passes.
-4. **Maintenance-window promotion**: Stop traffic, back up the database, run `uv run --locked --no-dev python -m app.db.migrate`, promote `staging` to `main`, deploy the new backend/frontend artifacts, and run post-deploy smoke checks.
+4. **Maintenance-window promotion (hosted version)**: Stop traffic, back up the database, run `uv run --locked --no-dev python -m app.db.migrate`, promote `staging` to `main`, deploy the new backend/frontend artifacts, and run post-deploy smoke checks.
 
 Before promotion or immediately after deploy, confirm: schema migration succeeded, all hosted CI checks passed, `GET /health` returns healthy JSON, `GET /chat/models` returns the model catalog, unauthenticated `POST /chat` returns `401` rather than SPA HTML, real sign-in and real chat work, displayed model identity matches the resolved Groq ID, quota settlement updates accurately, and Stop/disconnect cancellation halts upstream generation through the deployed proxy.
 
 ## Appendix: Optional PaaS adapters
 
-Self-hosted ASGI + PostgreSQL + static SPA is the primary deployment target. The repository also retains optional PaaS adapter configs; when using serverless or edge adapters, note that local host workspace tools and local `stdio` MCP subprocesses cannot safely persist or isolate across multi-tenant serverless invocations.
+These configurations are for the hosted version. When using serverless or edge adapters, note that local host workspace tools and local `stdio` MCP subprocesses cannot persist or be isolated between serverless calls.
 
 ### Vercel
 
@@ -232,7 +244,7 @@ Use Hobby only for personal, non-commercial projects within its [free limits](ht
 
 ## Agent runtime defaults
 
-Leave `GPTCRAFT_SINGLE_OPERATOR=false` on shared hosts. The default excludes built-in workspace tools from the graph and blocks registration of local stdio MCP servers. Set it to `true` only for a trusted single-operator workspace. Restart the backend after changing it. This setting grants access to the host. Per-session isolation remains tracked in #38. Review configured remote MCP services independently.
+Leave `GPTCRAFT_SINGLE_OPERATOR=false` on shared hosts. The default excludes built-in workspace tools from the graph and blocks registration of local stdio MCP servers. Set it to `true` only for a trusted single-operator workspace. Restart the backend after changing it. This setting grants access to the host. An approval is not a sandbox: a command can reach everything your account can. Review configured remote MCP services independently.
 
 MCP tiers accept integer values 1, 2 and 3. Other values require approval under Tier 2. Tool error details stay out of model context. Workspace searches stop at 5,000 entries, 4 MiB of input, an oversized line, cancellation or 200 matches. The response identifies partial results.
 

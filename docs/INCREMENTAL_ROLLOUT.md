@@ -1,5 +1,7 @@
 # GPTCraft incremental rollout
 
+> **Superseded plan.** Its feature sequence is no longer followed. It was written for the hosted version. For the current state see [project status](PROJECT_STATUS.md), for the direction [ADR 0005](adr/0005-installed-app-instead-of-hosted-service.md).
+
 Planning snapshot, 18 December 2026. [21 open issues](https://github.com/Nitsh-kumar/GPT_craft/issues?q=is%3Aissue%20is%3Aopen) cover both unfinished work and fixes awaiting evidence. The local branch `fix/agent-review` starts at `e7448a0` and contains uncommitted changes. The local `main` reference is `04c987d`. Neither reference identifies the deployed build. Refresh both before release.
 
 **First action** — record the deployed revision and inspect its registered tools in a shared-mode test deployment. If host workspace or stdio tools are reachable, suspend shared Agent Studio access immediately. Keep ordinary chat available where safe. Verify the local default-deny change separately before restoring access. An older build may ignore `GPTCRAFT_SINGLE_OPERATOR=false`.

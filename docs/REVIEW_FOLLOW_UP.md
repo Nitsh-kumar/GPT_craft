@@ -1,5 +1,7 @@
 # Architecture review follow-up
 
+> **Older record.** It describes the code on its date, and some findings have been fixed since. It was written for the hosted version. For the current state see [project status](PROJECT_STATUS.md), for the direction [ADR 0005](adr/0005-installed-app-instead-of-hosted-service.md).
+
 Compared [the review](ARCHITECTURE_REVIEW_2026-12-12.md) with 16 open and 14 closed GitHub issues and refreshed main `04c987d` and staging `e7448a0`. The local implementation branch is `fix/agent-review`, based on staging. GitHub has five new issues and seven existing issues with additional acceptance criteria. All remain open pending review and release verification.
 
 ## Local verification

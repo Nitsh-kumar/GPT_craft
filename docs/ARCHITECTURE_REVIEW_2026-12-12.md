@@ -1,5 +1,7 @@
 # GPTCraft architecture and release review
 
+> **Older record.** It describes the code on its date, and some findings have been fixed since. It was written for the hosted version. For the current state see [project status](PROJECT_STATUS.md), for the direction [ADR 0005](adr/0005-installed-app-instead-of-hosted-service.md).
+
 12 December 2026 · Fetched from origin · main `04c987d` · staging `e7448a0`
 
 **Decision — Hold shared Agent Studio deployment.** Keep host tools limited to a trusted single operator. Patch the developer toolchain on both branches now. Preserve staging's improvements, close the approval and accounting gaps below, then promote through the documented maintenance window. No production configuration was inspected.

@@ -10,6 +10,6 @@ The installed `mattpocock-skills` workflows speak in terms of five canonical tri
 | `ready-for-human`          | `ready-for-human`    | Requires human implementation            |
 | `wontfix`                    | `wontfix`            | Will not be actioned                     |
 
-When an Antigravity (AGY) CLI skill mentions a role (e.g., "apply the AFK-ready triage label"), apply the corresponding label string from this table with `gh issue edit <number> --add-label "<label>"`.
+When a skill mentions a role (e.g., "apply the AFK-ready triage label"), apply the corresponding label string from this table with `gh issue edit <number> --add-label "<label>"`.
 
 Edit the "Label in our tracker" column if this repository adopts custom GitHub label names.

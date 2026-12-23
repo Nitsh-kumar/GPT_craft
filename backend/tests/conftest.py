@@ -36,7 +36,7 @@ def isolated_schema():
     if engine.dialect.name == "sqlite":
         yield
         engine.dispose()
-        for suffix in ("", "-wal", "-shm"):
+        for suffix in ("", "-wal", "-shm", "-migrate"):
             Path(f"{engine.url.database}{suffix}").unlink(missing_ok=True)
         return
     # Create the schema before the application engine discovers its default schema.

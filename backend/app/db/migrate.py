@@ -3,8 +3,12 @@
 Run with application traffic stopped: python -m app.db.migrate
 No quota is reset on subsequent runs. Legacy tables are retained for rollback.
 """
+import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, time, timedelta
-from sqlalchemy import DDL, func, inspect, select, text
+from uuid import uuid4
+
+from sqlalchemy import DDL, String, cast, delete, exists, func, inspect, or_, select, text, update
 from sqlalchemy.schema import CreateIndex, CreateTable
 from app.ai.llm import PLAN_QUOTAS
 from app.db.base import Base
@@ -25,6 +29,7 @@ from app.db.models import (
     UserMemory,
     UserPreferences,
 )
+from app.db.crud_chat import RETIRED_BY_UPGRADE
 from app.db.crud_token import insert_once, utc_now
 from app.db.session import engine, SessionLocal
 
@@ -56,15 +61,54 @@ def rls_enable_statements(dialect) -> list[str]:
     ]
 
 
-# Older releases kept a conversation's checkpoints under its id. Keeping that value for
-# existing conversations leaves their saved state, including open approvals, reachable.
-FILL_THREAD_IDS = "UPDATE conversations SET thread_id = CAST(id AS VARCHAR) WHERE thread_id IS NULL"
+MIGRATION_WAIT_SECONDS = 60
+
+
+@contextmanager
+def _one_migration_at_a_time(bind):
+    """Make simultaneous migrations of one SQLite file take turns.
+
+    The lock is held on an empty file beside the database, because switching a new
+    database to WAL cannot wait. The system releases it if the process dies.
+    """
+    if bind.dialect.name != "sqlite":
+        yield
+        return
+    lock = sqlite3.connect(
+        f"{bind.url.database}-migrate", timeout=MIGRATION_WAIT_SECONDS, isolation_level=None)
+    try:
+        lock.execute("BEGIN EXCLUSIVE")
+        yield
+    finally:
+        lock.close()
+
+
+def _discard_unverified_agent_state(bind) -> None:
+    """Give older conversations fresh agent state and delete state nobody owns.
+
+    Older releases kept state under the conversation id, which could pass from a deleted
+    conversation to a new one, so the state may hold text from both. It is not carried
+    over. The next turn rebuilds the context from the conversation's stored messages.
+    """
+    with bind.begin() as conn:
+        older = list(conn.scalars(select(Conversation.id).where(or_(
+            Conversation.thread_id.is_(None),
+            Conversation.thread_id == cast(Conversation.id, String),
+        ))))
+        for conversation_id in older:
+            conn.execute(update(AgentApproval).where(
+                AgentApproval.conversation_id == conversation_id, AgentApproval.status == "pending",
+            ).values(status=RETIRED_BY_UPGRADE))
+            conn.execute(update(Conversation).where(Conversation.id == conversation_id).values(
+                thread_id=uuid4().hex, updated_at=Conversation.updated_at))
+        for model in (AgentCheckpointWrite, AgentCheckpointBlob, AgentCheckpoint):
+            conn.execute(delete(model).where(
+                ~exists().where(Conversation.thread_id == model.thread_id)))
 
 
 def _upgrade_postgres_conversations(bind) -> None:
     with bind.begin() as conn:
         conn.execute(text("ALTER TABLE conversations ADD COLUMN IF NOT EXISTS thread_id VARCHAR"))
-        conn.execute(text(FILL_THREAD_IDS))
         for index in Conversation.__table__.indexes:
             conn.execute(CreateIndex(index, if_not_exists=True))
 
@@ -118,7 +162,6 @@ def _upgrade_sqlite_conversations(bind) -> None:
             columns = {row[1] for row in cursor.execute("PRAGMA table_info(conversations)").fetchall()}
             if "AUTOINCREMENT" not in sql.upper() or "thread_id" not in columns:
                 _rebuild_sqlite_conversations(cursor, bind.dialect)
-            cursor.execute(FILL_THREAD_IDS)
             for index in Conversation.__table__.indexes:
                 cursor.execute(str(CreateIndex(index, if_not_exists=True).compile(dialect=bind.dialect)))
             cursor.execute("COMMIT")
@@ -131,6 +174,11 @@ def _upgrade_sqlite_conversations(bind) -> None:
 
 
 def migrate(bind=engine):
+    with _one_migration_at_a_time(bind):
+        _migrate(bind)
+
+
+def _migrate(bind):
     Base.metadata.create_all(bind)
     inspector = inspect(bind)
     approval_columns = {col["name"] for col in inspector.get_columns("agent_approvals")}
@@ -141,6 +189,7 @@ def migrate(bind=engine):
         _upgrade_postgres_conversations(bind)
     else:
         _upgrade_sqlite_conversations(bind)
+    _discard_unverified_agent_state(bind)
     with SessionLocal(bind=bind) as db:
         if bind.dialect.name == "postgresql":  # SQLite has no roles or row security.
             # These tables are internal to the privileged backend, never browser

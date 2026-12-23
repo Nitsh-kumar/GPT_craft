@@ -1,3 +1,7 @@
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 from sqlalchemy import inspect, text
@@ -180,3 +184,22 @@ def test_upgrade_remembers_ids_already_used_by_a_file_that_counts_them(sqlite_fi
     with sqlite_file.begin() as conn:
         new = conn.execute(Conversation.__table__.insert().values(user_id=1, title="New", thread_id="t"))
         assert new.inserted_primary_key[0] == 8
+
+
+@pytest.mark.parametrize("state", ["new", "older"])
+def test_simultaneous_sqlite_migrations_wait_for_each_other(tmp_path, monkeypatch, state, request):
+    path = tmp_path / "app.db"
+    if state == "older":
+        request.getfixturevalue("older_sqlite_file").dispose()
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{path.as_posix()}")
+    processes = [
+        subprocess.Popen([sys.executable, "-m", "app.db.migrate"], cwd=Path(__file__).parents[1],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for _ in range(5)
+    ]
+    outputs = [process.communicate(timeout=60)[0] for process in processes]
+    assert [process.returncode for process in processes] == [0] * 5, outputs
+    assert not any("Failed" in output for output in outputs)
+    with build_engine(f"sqlite:///{path.as_posix()}").connect() as conn:
+        assert conn.scalar(text("SELECT count(*) FROM plans")) == 3
+        assert conn.scalar(text("SELECT count(*) FROM conversations")) == (3 if state == "older" else 0)

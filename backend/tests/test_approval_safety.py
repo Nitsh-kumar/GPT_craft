@@ -27,6 +27,7 @@ from app.db.models import (
     AgentCheckpointWrite,
     Conversation,
     DailyQuota,
+    GenerationDetails,
     Message,
     QuotaReservation,
     UserMemory,
@@ -755,16 +756,84 @@ def test_provider_messages_pairs_repeated_and_misplaced_results():
 # Upgrading a database from an older release
 
 
-def test_open_card_survives_the_upgrade_and_runs_once(chat, model, workspace):
-    model.script = [[append_line("c1", "a.log")]]
-    card = chat.card()
+@pytest.mark.parametrize("keyed_by", ["no thread id", "conversation id"])
+def test_upgrade_drops_state_saved_by_an_earlier_owner_of_the_id(chat, model, registered, keyed_by):
+    model.script = ["old-reply", [append_line("c1", "old-card.log")]]
+    chat.send("old-question")
+    chat.card("old-request")
+    data, headers = registered("bob@example.com")
+    with SessionLocal() as db:  # The id went to Bob, whose chat kept adding to the same saved state.
+        db.query(AgentApproval).delete()
+        db.query(GenerationDetails).delete()
+        db.query(Message).delete()
+        db.query(Conversation).update({"user_id": data["user"]["id"], "title": "Bob"})
+        db.add_all([Message(conversation_id=chat.conversation_id, role=role, content=content)
+                    for role, content in (("user", "bob-question"), ("assistant", "bob-answer"))])
+        db.commit()
+    downgrade_conversations(engine)
+    migrate(engine)
+    if keyed_by == "conversation id":  # As written by an earlier build of this upgrade.
+        with SessionLocal() as db:
+            db.query(Conversation).update({"thread_id": str(chat.conversation_id)})
+            db.commit()
+        migrate(engine)
+
+    bob = Session(chat.client, headers, data["user"]["id"])
+    bob.conversation_id = chat.conversation_id
+    history = chat.client.get(f"/chat/{bob.conversation_id}/history", headers=headers).json()
+    assert [m["content"] for m in history] == ["bob-question", "bob-answer"]
+    for number in range(3):
+        model.seen.clear()
+        assert pick(bob.send(f"bob-{number}"), "error") == []
+        assert "old-" not in str(model.seen)
+        assert "bob-question" in str(model.seen) and "bob-answer" in str(model.seen)
+
+
+def test_upgraded_conversation_keeps_its_context_and_history(chat, model):
+    model.script = ["first-answer", "second-answer"]
+    chat.send("first-question")
+    chat.send("second-question")
+    history = f"/chat/{chat.conversation_id}/history"
+    before = chat.client.get(history, headers=chat.headers).json()
     downgrade_conversations(engine)
     migrate(engine)
     migrate(engine)
-    assert chat.pending()["actionId"] == card["actionId"]
-    parse(chat.decide(card))
-    assert chat.decide(card).status_code == 409
-    assert runs(workspace, "a.log") == 1
+    assert chat.client.get(history, headers=chat.headers).json() == before
+    model.seen.clear()
+    chat.send("third-question")
+    assert [m.content for m in model.seen[0][1:]] == [
+        "first-question", "first-answer", "second-question", "second-answer", "third-question"]
+
+
+def test_upgrade_retires_an_open_card_with_a_clear_message(chat, model, workspace):
+    model.script = [[append_line("c1", "a.log")], "ok", [append_line("c2", "b.log")]]
+    card = chat.card()
+    downgrade_conversations(engine)
+    migrate(engine)
+    assert chat.pending() is None
+    response = chat.decide(card)
+    assert response.status_code == 409
+    assert "updated" in response.json()["detail"] and "was not run" in response.json()["detail"]
+    assert pick(chat.send("hello"), "error") == []
+    current = chat.card("again")
+    migrate(engine)  # An upgraded database keeps its open cards and state.
+    parse(chat.decide(current))
+    assert (runs(workspace, "a.log"), runs(workspace, "b.log")) == (0, 1)
+
+
+def test_migration_deletes_state_of_conversations_that_no_longer_exist(chat, model):
+    model.script = [[append_line("c1", "a.log")]]
+    chat.card()
+    kept = stored(chat.conversation_id)
+    with SessionLocal() as db:
+        for row_model in CHECKPOINT_MODELS:
+            row = db.query(row_model).first()
+            values = {c.name: getattr(row, c.name) for c in row_model.__table__.columns}
+            db.add(row_model(**{**values, "thread_id": "999"}))
+        db.commit()
+    migrate(engine)
+    assert stored(999) == [0, 0, 0, 0]
+    assert stored(chat.conversation_id) == kept
 
 
 def test_deleted_id_is_not_given_out_again_after_the_upgrade(chat):

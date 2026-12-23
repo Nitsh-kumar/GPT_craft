@@ -161,7 +161,7 @@ def test_migrate_is_idempotent_and_preserves_data(registered):
     user_id = data["user"]["id"]
 
     with SessionLocal() as db:
-        convo = Conversation(user_id=user_id, title="Pre-migration chat")
+        convo = Conversation(user_id=user_id, title="Pre-migration chat", thread_id="thread_migrate_rls")
         db.add(convo)
         db.flush()
         msg = Message(conversation_id=convo.id, role="user", content="hello")

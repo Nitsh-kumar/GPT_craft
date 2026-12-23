@@ -13,6 +13,10 @@ from app.db.models import (
 )
 
 
+# Status of an approval that was open when its saved state was discarded by a migration.
+RETIRED_BY_UPGRADE = "retired_by_upgrade"
+
+
 def delete_checkpoints(db: Session, thread_id: str) -> None:
     """Delete a conversation's saved agent state. The caller commits."""
     for model in (AgentCheckpointWrite, AgentCheckpointBlob, AgentCheckpoint):

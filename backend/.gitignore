@@ -1,3 +1,4 @@
 # SQLite keeps recent writes in these files beside the database.
 *.db-wal
 *.db-shm
+*.db-migrate

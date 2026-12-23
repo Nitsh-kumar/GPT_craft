@@ -19,7 +19,7 @@ from app.ai.graph.history import NO_RESULT, NOT_RUN, tool_note, unanswered_calls
 from app.ai.llm import CRAFT_MODES, resolve_model
 from app.ai.tools import get_tool_tier, truncate_tool_output
 from app.core.config import get_settings
-from app.db.crud_chat import ChatCRUD, lock_conversation
+from app.db.crud_chat import RETIRED_BY_UPGRADE, ChatCRUD, lock_conversation
 from app.db.crud_token import AssistantReply, TokenUsageCRUD
 from app.db.session import SessionLocal
 from app.services.memory import MemoryService
@@ -246,6 +246,9 @@ class ChatService:
         approval = ChatCRUD.get_approval_by_id(db, action_id, user_id=user_id)
         if not approval:
             raise HTTPException(404, "Approval request not found or unauthorized.")
+        if approval.status == RETIRED_BY_UPGRADE:
+            raise HTTPException(409, "The app was updated while this approval was open. The action was not run. "
+                                     "Please ask for it again.")
         if approval.status != "pending":
             raise HTTPException(409, "This approval request was already used or is no longer current.")
         # Read now: the rows may be deleted while the decision is being prepared.

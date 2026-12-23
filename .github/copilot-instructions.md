@@ -6,7 +6,7 @@ You are assisting with development on **GPTCraft**, a production AI chat platfor
 
 ## 1. Monorepo Working Directory Discipline
 
-- **Backend**: Python FastAPI service in `backend/`. Commands (`pytest`, `uvicorn`, `alembic`) must be run with working directory `backend/` or `PYTHONPATH=backend` because imports use `from app....`.
+- **Backend**: Python FastAPI service in `backend/`. Run its commands there through uv, for example `uv run --locked python -m pytest -q`. Migrations: `uv run --locked python -m app.db.migrate`.
 - **Frontend**: React 19 SPA in `frontend/`. Commands (`npm run dev`, `npm run build`, `npm run lint`) must be run with working directory `frontend/`.
 - User tier hierarchy is `free` -> `super` -> `hyper`.
 - Auth endpoints (`/auth/login`, `/auth/register`) return camelCase (`accessToken`, `tokenType`, `user`).
@@ -34,6 +34,7 @@ The repository includes modular skills in `.github/skills/` that specify procedu
 ## 3. Verification & Quality Gates
 
 Before finalizing changes or declaring work complete:
-- Run backend test suite: `pytest` inside `backend/`
-- Run frontend type check and build: `npm run build` inside `frontend/`
+- Run `python scripts/verify.py` from the repository root on Mac, Windows or Linux (first `npm ci` in `frontend/`). Use `--only backend,frontend` for some parts.
+- Tests do not need PostgreSQL. They use a temporary SQLite file, and PostgreSQL too when podman works.
+- Report parts shown as "not run". They did not pass.
 - Ensure no secret keys (`GROQ_API_KEY`, `SECRET_KEY`, etc.) are exposed to frontend client bundles.

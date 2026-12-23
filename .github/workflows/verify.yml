@@ -114,6 +114,55 @@ jobs:
         working-directory: frontend
       - run: npm run test:e2e
         working-directory: frontend
+  # The same command that people and agents run on their own computers.
+  check:
+    name: Check (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            args: --require-postgres
+          - name: Windows
+            os: windows-2025
+            args: --only backend,frontend,docs,deps,secrets,scripts
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps: &check-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.12'
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - name: Install the test browser
+        if: matrix.name == 'Linux'
+        run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - run: uv run --no-project --python 3.14 scripts/verify.py ${{ matrix.args }}
+  # Do not make this a required check: hosted macOS machines can stay queued for more than
+  # 15 minutes, which would block every pull request. It is a job of its own so that the
+  # deployment does not wait for it either. Its result is still shown on the pull request.
+  check-macos:
+    name: Check (macOS)
+    strategy:
+      matrix:
+        include:
+          - name: macOS
+            args: --only backend,frontend,docs,deps,secrets,scripts
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps: *check-steps
   trivy:
     name: Trivy dependency scan
     runs-on: ubuntu-latest
@@ -137,7 +186,7 @@ jobs:
   deploy:
     name: Deploy Vercel production
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.deploy
-    needs: [backend, frontend, hooks, browser, trivy]
+    needs: [backend, frontend, hooks, browser, trivy, check]
     environment: vercel-production
     runs-on: ubuntu-latest
     timeout-minutes: 20

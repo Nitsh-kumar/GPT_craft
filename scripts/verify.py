@@ -5,7 +5,8 @@
   python scripts/verify.py --json result.json       also write the result to a file
 
 Exit code: 0 all required checks passed, 1 a check failed, 2 nothing failed but a
-required check could not run. A check that could not run is never shown as passed.
+required check could not run, 130 the run was interrupted. A check that could not run
+is never shown as passed.
 
 PostgreSQL runs when GPTCRAFT_TEST_DATABASE_URL is set or podman works. It is
 optional unless --require-postgres is given. Ownership needs --issue, --body-file
@@ -22,8 +23,10 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 from _repo import FAILED as EXIT_FAILED
@@ -37,45 +40,117 @@ TEST_URL = "GPTCRAFT_TEST_DATABASE_URL"
 BACKEND, FRONTEND = ROOT / "backend", ROOT / "frontend"
 # playwright.config.ts always uses this port.
 E2E_PORT = 3000
+EXIT_INTERRUPTED = 130
+
+# Set once the user asks to stop. RUNNING holds the commands that may be stopped at any time.
+STOPPING = threading.Event()
+RUNNING, LOCK = set(), threading.Lock()
 
 
 class CannotRun(Exception):
     """The check could not start, for example because a tool is missing."""
 
 
+class Interrupted(Exception):
+    """The user stopped the run."""
+
+
+def children_of(root):
+    """Every process below this one, including those that moved to a process group of their own."""
+    try:
+        listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
+    except OSError:
+        return set()
+    children = {}
+    for line in listing.splitlines():
+        pid, parent = map(int, line.split())
+        children.setdefault(parent, []).append(pid)
+    found, waiting = set(), [root]
+    while waiting:
+        new = [pid for pid in children.get(waiting.pop(), []) if pid not in found]
+        found.update(new)
+        waiting += new
+    return found
+
+
 def stop(process):
     """Stop a command together with everything it started."""
+    if process.poll() is not None:
+        return
     if os.name == "nt":
         subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
-    else:
+        return
+
+    def send(function, target, kind):
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+            function(target, kind)
+        except (ProcessLookupError, PermissionError):
             pass
 
+    # Freeze first. A process that is frozen cannot start another one while we look.
+    send(os.killpg, process.pid, signal.SIGSTOP)
+    frozen = set()
+    while new := children_of(process.pid) - frozen:
+        for pid in new:
+            send(os.kill, pid, signal.SIGSTOP)
+        frozen |= new
+    for pid in frozen:
+        send(os.kill, pid, signal.SIGKILL)
+    send(os.killpg, process.pid, signal.SIGKILL)
 
-def run(command, cwd=ROOT, env=None, timeout=900, stdin=None):
-    """Run a command and return (exit code, output)."""
+
+def run(command, cwd=ROOT, env=None, timeout=900, stdin=None, *, protected=False):
+    """Run a command and return (exit code, output).
+
+    A protected command, used to create and remove containers, also runs to its end after an interrupt.
+    """
     program = shutil.which(command[0])
     if not program:
         raise CannotRun(f"{command[0]} is not installed")
-    process = subprocess.Popen(
-        [program, *command[1:]], cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, start_new_session=os.name != "nt")
-    try:
-        output, _ = process.communicate(stdin, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    # Commands get their own process group, so that Ctrl-C reaches only this script, which then stops them.
+    own_group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+                 else {"start_new_session": True})
+    # A file instead of a pipe: whatever outlives the command cannot keep us waiting.
+    with tempfile.TemporaryFile() as log:
+        with LOCK:
+            if STOPPING.is_set() and not protected:
+                raise Interrupted
+            process = subprocess.Popen(
+                [program, *command[1:]], cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
+                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, **own_group)
+            if not protected:
+                RUNNING.add(process)
+        code, note = None, ""
+        try:
+            process.communicate(stdin, timeout=timeout)
+            code = process.returncode
+        except subprocess.TimeoutExpired:
+            stop(process)
+            process.wait()
+            code, note = 1, f"\nStopped after {timeout} seconds."
+        finally:
+            if code is None:
+                stop(process)
+            with LOCK:
+                RUNNING.discard(process)
+        if STOPPING.is_set() and not protected:
+            raise Interrupted
+        log.seek(0)
+        return code, log.read().decode("utf-8", "replace") + note
+
+
+def stop_everything():
+    with LOCK:
+        STOPPING.set()
+        running = list(RUNNING)
+    for process in running:
         stop(process)
-        output, _ = process.communicate()
-        return 1, output.decode("utf-8", "replace") + f"\nStopped after {timeout} seconds."
-    except BaseException:
-        stop(process)
-        raise
-    return process.returncode, output.decode("utf-8", "replace")
 
 
 class PostgresContainer:
     """A disposable PostgreSQL server that only this run uses."""
+
+    IMAGE = "docker.io/library/postgres:16-alpine"
 
     def __init__(self):
         self.podman = find_podman()
@@ -83,8 +158,8 @@ class PostgresContainer:
         self.name = f"{prefix}-pg-{secrets.token_hex(6)}"
         self.created = False
 
-    def call(self, *args, env=None, stdin=None):
-        return run([self.podman, *args], env=env, stdin=stdin, timeout=300)
+    def call(self, *args, **options):
+        return run([self.podman, *args], timeout=300, **options)
 
     def __enter__(self):
         if not self.podman:
@@ -98,21 +173,27 @@ class PostgresContainer:
             raise
 
     def start(self):
+        # Download separately. That may take long, so an interrupt may stop it.
+        if self.call("image", "exists", self.IMAGE)[0]:
+            code, output = self.call("pull", "-q", self.IMAGE)
+            if code:
+                raise CannotRun(f"podman could not download PostgreSQL: {output.strip()[-300:]}")
         password = secrets.token_hex(24)
         # The value is passed by name, so it never appears in a command line.
         env = {**os.environ, "POSTGRES_PASSWORD": secrets.token_hex(24)}
+        # Cutting this short could leave a container that appears after we tried to remove it.
         self.created = True
-        code, output = self.call("run", "-d", "--rm", "--name", self.name, "--memory", "384m",
+        code, output = self.call("run", "-d", "--pull", "never", "--rm", "--name", self.name, "--memory", "384m",
                                  "--publish", "127.0.0.1::5432", "--env", "POSTGRES_PASSWORD",
-                                 "--env", "POSTGRES_DB=gptcraft_test", "docker.io/library/postgres:16-alpine",
-                                 "-c", "shared_buffers=32MB", "-c", "max_connections=40", env=env)
+                                 "--env", "POSTGRES_DB=gptcraft_test", self.IMAGE,
+                                 "-c", "shared_buffers=32MB", "-c", "max_connections=40", env=env, protected=True)
         if code:
             raise CannotRun(f"podman could not start PostgreSQL: {output.strip()[-300:]}")
         for _ in range(90):
             # The temporary setup server does not listen on TCP, so this waits for the real one.
             if self.call("exec", self.name, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres")[0] == 0:
                 break
-            time.sleep(1)
+            STOPPING.wait(1)
         else:
             raise CannotRun("PostgreSQL did not start within 90 seconds")
         # Like scripts/postgres.ps1, test with a database owner that is not a superuser.
@@ -126,7 +207,7 @@ class PostgresContainer:
 
     def __exit__(self, *_):
         if self.created:
-            self.call("rm", "-f", "-v", "--ignore", self.name)
+            self.call("rm", "-f", "-v", "-t", "0", "--ignore", self.name, protected=True)
 
 
 def need_node_modules():
@@ -228,6 +309,8 @@ def execute(name, required, function, prepared):
         reason = "" if code == 0 else f"exit code {code}"
     except CannotRun as error:
         status, reason = NOT_RUN, str(error)
+    except Interrupted:
+        status, reason = NOT_RUN, "interrupted"
     except Exception as error:  # A broken check must never count as a pass.
         status, reason = FAILED, f"{type(error).__name__}: {error}"
     seconds = round(time.monotonic() - started, 1)
@@ -243,7 +326,34 @@ def prepare_backend():
         raise RuntimeError(f"uv sync failed: {output.strip()[-500:]}")
 
 
-def overall(results):
+def interrupt(*_):
+    raise KeyboardInterrupt
+
+
+def collect(futures):
+    """Wait for every result. Returns whether the user interrupted the run."""
+    interrupted = False
+    for name in ("SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), interrupt)
+    try:
+        # Windows notices Ctrl-C only between short waits.
+        while wait(futures, timeout=0.2).not_done:
+            pass
+    except KeyboardInterrupt:
+        interrupted = True
+        # A second Ctrl-C must not cut the clean-up short.
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), signal.SIG_IGN)
+        print("\nInterrupted. Stopping and cleaning up.", flush=True)
+        stop_everything()
+    return interrupted
+
+
+def overall(results, interrupted=False):
+    if interrupted:
+        return "interrupted", EXIT_INTERRUPTED
     if any(result["status"] == FAILED for result in results):
         return FAILED, EXIT_FAILED
     if any(result["status"] == NOT_RUN and result["required"] for result in results):
@@ -287,6 +397,7 @@ def main(argv=None):
     with ThreadPoolExecutor(max_workers=len(checks) + 1) as pool:
         prepared = pool.submit(prepare_backend) if any(name.startswith("backend") for name, *_ in checks) else None
         waiting = [pool.submit(execute, *check, prepared) for check in checks]
+        interrupted = collect(waiting)
         results = [future.result() for future in waiting]
 
     for result in results:
@@ -298,7 +409,7 @@ def main(argv=None):
         optional = "" if result["required"] or result["status"] != NOT_RUN else "optional, "
         reason = f" ({optional}{result['reason']})" if result["reason"] else ""
         print(f"  {result['status']:8} {result['name']}{without_passwords(reason)}")
-    result, code = overall(results)
+    result, code = overall(results, interrupted)
     print(f"Result: {result}")
 
     if args.json:

@@ -47,7 +47,14 @@ export interface ApprovalRequiredEnvelope {
   parameters: Record<string, unknown>;
   rationale: string;
   diff?: string;
+  /** JSON text of the values that hold a number the browser would round. */
+  exactText?: Record<string, string>;
+  /** An answer was sent, but it is not known whether it arrived. */
+  answerUnknown?: boolean;
 }
+
+/** 'check' asks the server again whether the request is still open. */
+export type ApprovalAnswer = 'approve' | 'modify' | 'reject' | 'check';
 
 export interface ApprovalDecisionPayload {
   actionId: string;
@@ -75,7 +82,8 @@ export interface AgentActionTelemetry {
   args: Record<string, unknown>;
   tier: number;
   output?: string;
-  status?: 'running' | 'completed' | 'failed' | 'aborted' | 'rejected';
+  /** 'unknown': started, but the connection ended before a result arrived. */
+  status?: 'running' | 'completed' | 'failed' | 'aborted' | 'rejected' | 'unknown';
   durationMs?: number;
   startTime?: number;
   exitCode?: number;

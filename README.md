@@ -37,7 +37,7 @@ npm ci
 cp .env.example .env
 ```
 
-Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` in `.env` to your Supabase project. The example address is not valid and leaves the page blank. Without a project, use `https://example.supabase.co` and any text as the key. Then run `npm run dev` and open `http://localhost:3000`.
+Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` in `.env` to your Supabase project. Without a project, the example values open the page, but its sign-in form does not work. Then run `npm run dev` and open `http://localhost:3000`.
 
 **3. Sign in.** The sign-in page needs a real Supabase project. Without one, create an account with `POST /auth/register` at `http://localhost:8000/docs`, copy the `accessToken` from the answer, and open `http://localhost:3000/auth-success#token=<accessToken>`.
 

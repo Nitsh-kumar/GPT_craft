@@ -30,12 +30,13 @@ GPTCraft is becoming an app that people install on a Mac or Windows PC ([ADR 000
 
 **Development**
 - One check command, `scripts/verify.py`, runs on Mac, Windows and Linux and in CI.
-- `scripts/dev_podman.py` builds and starts the web app, backend and database in containers. See the known problems.
+- `scripts/dev_podman.py` builds and starts the web app, backend and database in containers.
 
 ### Known problems
 
-- The page stays blank if `VITE_SUPABASE_URL` is empty or keeps the example value. The page started by `scripts/dev_podman.py` is blank for this reason. The [README](../README.md#run-it-for-development) has settings that work.
-- The sign-in page works only with a Supabase project.
+- The page stays blank if `VITE_SUPABASE_URL` is empty or not a valid address.
+- The sign-in and sign-up forms work only with a Supabase project. For development, `scripts/dev_podman.py open` signs in without one.
+- In a long agent conversation, earlier messages can reach the model more than once.
 - After a reload, earlier actions of the agent are missing from the conversation ([#37](https://github.com/Nitsh-kumar/GPT_craft/issues/37)).
 - An approved action has been seen twice on the screen, once as still running ([#40](https://github.com/Nitsh-kumar/GPT_craft/issues/40)).
 - Opening another conversation stops the reply that is being written ([#41](https://github.com/Nitsh-kumar/GPT_craft/issues/41)).

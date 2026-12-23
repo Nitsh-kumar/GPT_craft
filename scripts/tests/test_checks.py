@@ -172,6 +172,51 @@ class Secrets(unittest.TestCase):
                      "gsk_" + "x" * 40, "sk-" + "your_key_here" * 3, "http://localhost:3000/a@b"):
             self.assertEqual([], check_secrets.findings(text), text[:30])
 
+    def test_a_familiar_start_does_not_excuse_a_url_password(self):
+        for start in ("my_", "your_", "replace-", "insert_"):
+            text = f"postgresql://admin:{start}{self.RANDOM[:12]}" + "@db.example-host.net/x"
+            self.assertEqual([(1, "URL with a password")], check_secrets.findings(text), start)
+
+    def test_literal_assignments(self):
+        value = self.RANDOM[:14]
+        for name, text in (("a.py", 'DB_PASSWORD = "{}"'), ("a.py", 'secret_key: str = "{}"'),
+                           ("a.py", 'connect(password="{}")'), ("a.py", 'os.environ["API_TOKEN"] = "{}"'),
+                           ("a.py", 'os.getenv("API_TOKEN", "{}")'), ("a.ts", "const apiKey = '{}';"),
+                           ("a.json", '{{"client-secret": "{}"}}'), (".env.example", "GROQ_API_KEY={}"),
+                           ("a.yml", "  password: {}"), ("a.sh", "export ACCESS_TOKEN={}"),
+                           ("a.ps1", "$password = '{}'"), ("a.toml", 'api_key = "{}"')):
+            self.assertEqual([(1, "password, secret, token or key")],
+                             check_secrets.findings(text.format(value), name), text)
+
+    def test_values_that_are_not_credentials(self):
+        for name, text in (("a.py", 'token_type = "bearer-kind"'), ("a.py", 'tokenUrl="auth/login"'),
+                           ("a.py", "password = read_password(source)"), ("a.py", 'secret = os.environ["SECRET_KEY"]'),
+                           ("a.py", 'password == "different-value"'), ("a.py", 'token = f"Bearer {value}"'),
+                           ("a.py", 'password = ""'), ("a.sh", 'PGPASSWORD="$DB_PASSWORD"'),
+                           ("a.yml", "TOKEN: ${{ secrets.SOME_TOKEN }}"), ("a.yml", "id-token: write"),
+                           ("a.yml", ': "${API_TOKEN:?Missing API_TOKEN}"'), ("a.ts", "{ token: 'a piece of a reply' }"),
+                           ("a.env", "MAX_OUTPUT_TOKENS=123456"), ("a.env", "API_KEY=  # set this"),
+                           ("a.md", f'password = "{self.RANDOM}"')):
+            self.assertEqual([], check_secrets.findings(text, name), text)
+
+    def test_allowed_values_belong_to_their_files(self):
+        value = self.RANDOM[:14]
+        with mock.patch.dict(check_secrets.TEST_VALUES, {("backend/tests/*", value): "invented"}, clear=True):
+            line = f'password = "{value}"'
+            self.assertEqual([], check_secrets.findings(line, "backend/tests/test_a.py"))
+            self.assertEqual(1, len(check_secrets.findings(line, "backend/app/a.py")))
+
+    def test_every_allowed_value_has_a_reason(self):
+        for reason in check_secrets.TEST_VALUES.values():
+            self.assertGreater(len(reason), 10)
+
+    def test_text_encodings(self):
+        text = f"first\nurl = postgresql://admin:{self.RANDOM}" + "@db.example-host.net/x\n"
+        for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be"):
+            found = check_secrets.findings(check_secrets.decode(text.encode(encoding)))
+            self.assertEqual([(2, "URL with a password")], found, encoding)
+        self.assertIsNone(check_secrets.decode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\1\2\3\xff\xfe" * 9))
+
 
 class Verify(unittest.TestCase):
     def run_checks(self, *functions, required=True):

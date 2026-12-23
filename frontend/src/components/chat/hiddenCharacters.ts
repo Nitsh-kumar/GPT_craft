@@ -18,6 +18,7 @@ export function splitHidden(text: string, layoutIsPlain = false): TextPart[] {
     from = match.index + found.length;
     if (found === '\n') parts.push({ mark: '↵', name: 'Line break', newline: true });
     else if (found === '\r\n') parts.push({ mark: 'CR ↵', name: 'Windows line break', newline: true });
+    else if (found === '\r') parts.push({ mark: 'CR', name: 'Carriage return' });
     else if (found === '\t') parts.push({ mark: '⇥', name: 'Tab' });
     else if (found.startsWith('  ')) parts.push({ mark: `${found.length} spaces`, name: 'Long run of spaces' });
     else parts.push({ mark: codePoint(found), name: 'Hidden character' });

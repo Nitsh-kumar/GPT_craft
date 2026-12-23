@@ -13,8 +13,8 @@ test('hidden, direction-changing and look-alike characters become marks', () => 
 
 test('line breaks, tabs and long gaps are shown, or left alone in ordinary text', () => {
   const text = `a\nb\r\nc\rd\te${' '.repeat(9)}f  g`;
-  assert.equal(marks(text), 'a[↵]b[CR ↵]c[U+000D]d[⇥]e[9 spaces]f  g');
-  assert.equal(marks(text, true), `a\nb[CR ↵]c[U+000D]d\te${' '.repeat(9)}f  g`);
+  assert.equal(marks(text), 'a[↵]b[CR ↵]c[CR]d[⇥]e[9 spaces]f  g');
+  assert.equal(marks(text, true), `a\nb[CR ↵]c[CR]d\te${' '.repeat(9)}f  g`);
 });
 
 test('ordinary text in any language is unchanged', () => {

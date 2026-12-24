@@ -188,7 +188,7 @@ class AgentApproval(Base):
     model_used = Column(String, nullable=True)
     status = Column(String, default="pending", nullable=False)
     user_feedback = Column(Text, nullable=True)
-    # After approval: "running", then what became of the action. Empty until it starts.
+    # What became of the action after approval. Empty while that is not known.
     outcome = Column(String, nullable=True)
     result = Column(Text, nullable=True)
     run_parameters = Column(Text, nullable=True)  # Only if the user changed them.

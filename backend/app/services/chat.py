@@ -153,19 +153,14 @@ def _thread_id(conversation) -> str:
     return conversation.thread_id
 
 
-def _saved_messages(thread_id: str) -> tuple[list, dict]:
-    """Return what the next turn continues from, and tool results that are not part of it yet.
+def _saved_messages(thread_id: str) -> list:
+    """Return the messages the next turn continues from.
 
-    A reply that ends between two steps leaves the results of its last step beside the
-    saved state. The graph shows them when asked, but drops them when the next turn begins.
+    get_state() also shows results that a stopped reply left beside the saved state,
+    but the graph drops those when the next turn begins.
     """
-    config = {"configurable": {"thread_id": thread_id}}
-    checkpoint = agent.checkpointer.get_tuple(config)
-    if checkpoint is None:
-        return [], {}
-    saved = list(checkpoint.checkpoint["channel_values"].get("messages") or [])
-    shown = agent.get_state(config).values.get("messages") or []
-    return saved, {m.tool_call_id: m for m in shown[len(saved):] if isinstance(m, ToolMessage)}
+    saved = agent.checkpointer.get_tuple({"configurable": {"thread_id": thread_id}})
+    return list(saved.checkpoint["channel_values"].get("messages") or []) if saved else []
 
 
 def _note_for(call: dict, approval) -> ToolMessage:
@@ -247,7 +242,7 @@ class ChatService:
         mode = (mode or "standard").lower()
         if mode not in CRAFT_MODES:
             raise HTTPException(422, "Unknown Craft Mode")
-        stored, saved, unsaved, thread_id = [], [], {}, None
+        stored, saved, thread_id = [], [], None
         if conversation_id is not None:
             conversation = ChatCRUD.get_conversation(db, conversation_id)
             if not conversation or conversation.user_id != user_id:
@@ -255,7 +250,7 @@ class ChatService:
             thread_id = _thread_id(conversation)
             stored = [SimpleNamespace(id=m.id, role=m.role, content=m.content)
                       for m in ChatCRUD.get_messages_for_conversation(db, conversation_id)]
-            saved, unsaved = _saved_messages(thread_id)
+            saved = _saved_messages(thread_id)
         clean = without_repeats(saved, stored)
         # The saved state already holds the conversation, so only what it lacks is added.
         known = {m.id for m in clean}
@@ -269,7 +264,7 @@ class ChatService:
 
         # Answer the calls the conversation stopped on, before anything else is added.
         approval = ChatCRUD.get_newest_approval(db, conversation_id) if open_calls else None
-        notes = [unsaved.get(call["id"]) or _note_for(call, approval) for call in open_calls]
+        notes = [_note_for(call, approval) for call in open_calls]
         window = provider_messages([*clean, *notes, *added, HumanMessage(content=message)], MAX_CONTEXT_MESSAGES)
         reservation = TokenUsageCRUD.reserve(
             db,

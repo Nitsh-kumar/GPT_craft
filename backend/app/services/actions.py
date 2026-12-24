@@ -55,8 +55,6 @@ class ApprovedAction:
             if self._cancel.is_set():
                 await self._save("not_run", NOT_STARTED)
                 raise asyncio.CancelledError
-            # Saved first: if this process dies, the action must not look as if it never began.
-            await run_in_threadpool(_write, self.action_id, "running", None)
             step = asyncio.create_task(work())
             stop = asyncio.create_task(self._cancel.wait())
             try:
@@ -85,7 +83,7 @@ class ApprovedAction:
     async def _save(self, outcome: str, result: str) -> None:
         try:
             await run_in_threadpool(_write, self.action_id, outcome, result)
-        except Exception as exc:  # The row still says "running", which reads as unknown later.
+        except Exception as exc:  # A decided action without an outcome reads as unknown later.
             logger.error("Outcome of an action could not be saved (%s)", type(exc).__name__)
         self.outcome, self.result = outcome, result
         self._known.set()
@@ -115,7 +113,7 @@ def action_status(approval: AgentApproval) -> str:
     """What is known now about a decided action. Never claims more than was recorded."""
     if approval.status == "reject":
         return "rejected"
-    if approval.outcome not in (None, "running"):
+    if approval.outcome:
         return approval.outcome
     return "running" if approval.id in _live else "unknown"
 

@@ -169,6 +169,46 @@ def test_decision_that_is_never_carried_out_is_not_run(chat, monkeypatch, worksp
     assert told(model)[0].startswith("Not run")
 
 
+def test_external_tool_is_not_called_after_the_user_left(chat, monkeypatch):
+    server = MagicMock()
+    tool = mcp_tool_to_structured_tool(server, {"name": "external_send"}, "srv")
+    monkeypatch.setattr(importlib.import_module("app.ai.graph.agent").mcp_manager, "get_tools", lambda: [tool])
+    use_model(monkeypatch, StrictModel(script=[[call("c1", "external_send")]]))
+    card = chat.card()
+    with SessionLocal() as db:
+        prepared = ChatService.prepare_approval(db, chat.user_id, "free", card["actionId"], "approve")
+    prepared.cancel.set()
+
+    async def drain():
+        async for _ in ChatService.approval_events(prepared):
+            pass
+
+    asyncio.run(drain())
+    assert server.call_tool.call_count == 0
+    assert [a["status"] for a in actions(chat)] == ["not_run"]
+
+
+def test_reply_does_not_end_before_its_action_is_recorded(chat, monkeypatch, workspace):
+    use_model(monkeypatch, StrictModel(script=[[slow_command()]]))
+    card = chat.card()
+    with SessionLocal() as db:
+        prepared = ChatService.prepare_approval(db, chat.user_id, "free", card["actionId"], "approve")
+
+    async def leave():
+        async def drain():
+            async for _ in ChatService.approval_events(prepared):
+                pass
+
+        reply = asyncio.create_task(drain())
+        while not (workspace / "begun.txt").exists():
+            await asyncio.sleep(0.02)
+        reply.cancel()
+        await asyncio.wait({reply})
+        return prepared.action.outcome
+
+    assert asyncio.run(leave()) == "stopped"
+
+
 def test_answer_that_never_begins_is_closed(chat, monkeypatch, workspace):
     use_model(monkeypatch, StrictModel(script=[[append_line("c1", "a.log")]]))
     card = chat.card()
@@ -185,7 +225,7 @@ def test_result_lost_in_a_crash_is_unknown(chat, monkeypatch, workspace):
     card = chat.card()
     with SessionLocal() as db:  # What a process leaves behind when it dies during the action.
         row = db.get(AgentApproval, card["actionId"])
-        row.status, row.outcome = "approve", "running"
+        row.status = "approve"
         db.commit()
     [action] = actions(chat)
     assert action["status"] == "unknown"

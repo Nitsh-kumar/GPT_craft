@@ -265,7 +265,8 @@ class MemoryService:
         previous = ""
         for match in SENTENCE.finditer(words):
             sentence = match["body"].strip()
-            found = _find_fact(sentence, "?" in match["end"])
+            # "My stack is:" is only half a statement.
+            found = None if sentence.endswith(":") else _find_fact(sentence, "?" in match["end"])
             if not found and (":" in sentence or OTHER_VOICE.search(sentence)):
                 break  # What follows is most likely pasted or invented.
             secret = SECRET.search(f"{previous}\n{sentence}")

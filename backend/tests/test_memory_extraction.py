@@ -114,6 +114,7 @@ NOT_SAVED = [
     "My project is late.",
     "My project is a disaster.",
     "I'm building a Docker image and it fails.",
+    "Remember that my stack is:\nSee the attached list.",
     # Things that must never be stored
     "Remember that my password is hunter2.",
     "Please remember my wifi password: maple-tree-42",

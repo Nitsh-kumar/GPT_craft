@@ -43,7 +43,7 @@ Evidence includes [conversation deletion](../backend/app/db/crud_chat.py#L40), [
 
 ### 3. Critical · Different identity providers can converge on an account by email
 
-[Local registration](../backend/app/api/routes/auth.py#L13) grants credentials immediately. [Identity resolution](../backend/app/services/auth.py#L94) falls back from a subject miss to email. An existing row can be returned even if its stored Supabase subject differs. The Google path also links by email and [local JWTs](../backend/app/core/security.py#L46) identify the user by email. The SPA's use of Supabase does not disable local API routes. This creates a risk of two principals retaining access to the same data. This finding comes from code inspection.
+How the hosted version decides that two sign-ins belong to the same person must be made stricter before launch.
 
 **Required change.** Launch with one verified identity path or explicitly link identities after proof of control. Key external identities by issuer and subject, reject mismatches, issue local tokens for immutable internal IDs and audit legacy links. [Google's identity guidance](https://developers.google.com/identity/openid-connect/openid-connect) explains why email is unsuitable as the durable key. Verify duplicate emails, changed emails, disabled accounts, concurrent first login and session revocation.
 

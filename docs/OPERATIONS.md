@@ -27,7 +27,7 @@ npm ci
 
 ### Development in containers
 
-`uv run --no-project --python 3.14 scripts/dev_podman.py up` builds and starts the web app, backend and PostgreSQL in podman. `status`, `open` and `down` manage them, and `--llm-url` connects a model server on this computer. **Known problem:** the web page stays blank because the script sets no Supabase address. The backend works.
+`uv run --no-project --python 3.14 scripts/dev_podman.py up` builds and starts the web app, backend and PostgreSQL in podman. `status`, `open` and `down` manage them, and `--llm-url` connects a model server on this computer. `open` signs in to a throwaway account; signing in on the page itself does not work, because the Supabase address is invented.
 
 ### Production runtime setup (hosted version)
 

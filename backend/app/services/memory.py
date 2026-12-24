@@ -2,8 +2,8 @@
 
 Nothing is saved from a message that seems to contain a secret (see `_has_secret`). Fixed rules
 cannot catch every secret. Not caught:
-- a secret that is not called one and looks like ordinary words or a short number
-  ("remember that I use plumtree for the bank", "my locker opens with 4821")
+- a secret that is not called one and looks like ordinary words or a number of up to three digits
+  ("remember that I use plumtree for the bank", "my locker opens with 482")
 - a name for it that is badly misspelled, or in a language that is not listed
 - a secret named in another message ("my password is the word I gave you earlier")
 - anything that the user adds by hand: `add_memory` does not check
@@ -135,6 +135,9 @@ SECRET_SHAPE = _rule(
     r"\b(?:social\s+security|(?:card|account|routing)\s+number|(?:seed|recovery)\s+(?:phrase|words))\b"
     r"|\bcode\b[^.!?\n]{0,40}\d{3,}|\b(?:door|gate|alarm|entry|access|security|verification|recovery|safe)\s+code\b"
     r"|\b(?:12|24|twelve|twenty-?\s?four)\s+words\b|(?:\bis|'s|[:=])\s*\d{4,8}\b"
+    # Any longer number except a year (PINs, ID and bank numbers), and a code such as K7Q-9PX-22M
+    r"|(?<![\d.,])(?!(?:19|20)\d\d(?![\d-]))\d{4,}(?!\d)|(?<!\d)\d{2,4}[ -]\d{2,4}[ -]\d{2,4}(?!\d)"
+    r"|(?<!\w)(?=\w{0,8}\d[\w-]{0,40}-\w{0,8}\d)(?=[\w-]{0,40}[a-z])\w{2,8}(?:-\w{2,8}){2,}(?!\w)"
     # A URL with a password or a long part, a long number, a word with digits at the end
     r"|://[^\s/:]{0,100}:[^\s/@]{1,100}@|://[^\s]{1,200}[/=]\w{16}|(?:\d[ -]?){12,}|(?<![a-z])[a-z]{5,40}\d{2,}"
     # Letters with digits and symbols, a long word with digits, a very long word, a word in mIxEd case

@@ -205,3 +205,24 @@ def test_ranking_matches_technology_as_whole_words(client, query, tech_first):
         MemoryService.add_memory(db, user_id, "Likes long walks", category="preference")
         ranked = MemoryService.get_relevant_memories(db, user_id, query)
     assert (ranked[0] == "Uses Django") is tech_first
+
+
+@pytest.mark.parametrize("text", [
+    "Remember that my social is 512-84-7739",
+    "Remember that my sort code is 20-45-19",
+    "Remember that my safe is 14-32-07",
+    "Remember that my phone unlocks with 2580",
+    "Remember that my access is K7Q-9PX-22M",
+    "Remember that my member number is 48 21 77 03",
+])
+def test_messages_with_long_numbers_or_codes_are_never_saved(text):
+    assert MemoryService.extract_memories_from_text(text) == []
+
+
+@pytest.mark.parametrize("text", [
+    "Remember that my company was founded in 2019",
+    "Remember that my team has 12 people",
+    "Remember that my son is a 10-year-old",
+])
+def test_years_and_small_numbers_do_not_prevent_saving(text):
+    assert MemoryService.extract_memories_from_text(text)

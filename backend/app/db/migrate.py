@@ -185,6 +185,16 @@ def _migrate(bind):
     if "model_used" not in approval_columns:
         with bind.begin() as conn:
             conn.execute(text("ALTER TABLE agent_approvals ADD COLUMN model_used VARCHAR"))
+    outcome_columns = {"outcome": "VARCHAR", "result": "TEXT", "run_parameters": "TEXT",
+                       "tool_call_id": "VARCHAR", "message_id": "INTEGER"}
+    with bind.begin() as conn:
+        for name, kind in outcome_columns.items():
+            if name not in approval_columns:
+                conn.execute(text(f"ALTER TABLE agent_approvals ADD COLUMN {name} {kind}"))
+        if "outcome" not in approval_columns:
+            # Older releases did not record whether an approved action finished.
+            conn.execute(update(AgentApproval).where(AgentApproval.status.in_(("approve", "modify")))
+                         .values(outcome="unknown", updated_at=AgentApproval.updated_at))
     if bind.dialect.name == "postgresql":
         _upgrade_postgres_conversations(bind)
     else:

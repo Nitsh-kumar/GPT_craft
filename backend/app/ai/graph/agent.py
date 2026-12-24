@@ -8,11 +8,12 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_core.messages import SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from app.ai.graph.checkpointer import SQLAlchemyCheckpointSaver
-from app.ai.graph.history import provider_messages
+from app.ai.graph.history import provider_messages, without_repeats
 from app.ai.graph.state import AgentState
 from app.ai.llm import get_llm, CRAFT_MODES
 from app.ai.mcp import mcp_manager
 from app.ai.mcp.manager import host_tools_enabled
+from app.ai.provider_stream import ReplyWatch
 from app.ai.tools.workspace import TIER_1_TOOLS, TIER_2_TOOLS
 from app.core.config import get_settings
 
@@ -82,14 +83,17 @@ async def chatbot_node(state: AgentState, config: RunnableConfig):
     )
     full_system_prompt = base_system_prompt + personalization_block
 
-    history = provider_messages(list(state.get("messages", [])), MAX_CONTEXT_MESSAGES)
+    # Stored messages are only passed when continuing a turn; prepare() cleans new ones.
+    saved = without_repeats(list(state.get("messages", [])), options.get("stored_messages") or [])
+    history = provider_messages(saved, MAX_CONTEXT_MESSAGES)
     messages = [SystemMessage(content=full_system_prompt)] + history
 
     timeout_seconds = get_settings().generation_timeout_seconds
     cancel_event = options.get("cancel_event")
 
     # Request-scoped transport closes sockets even when the graph is cancelled.
-    async with httpx.AsyncClient(timeout=timeout_seconds) as transport:
+    watch = ReplyWatch()
+    async with httpx.AsyncClient(timeout=timeout_seconds, event_hooks=watch.hooks) as transport:
         llm = get_llm(
             tier=user_tier,
             model_id=model_id,
@@ -101,6 +105,7 @@ async def chatbot_node(state: AgentState, config: RunnableConfig):
 
         if cancel_event is None:
             response = await llm_with_tools.ainvoke(messages, config=config)
+            watch.check(response)
             return {"messages": [response]}
 
         generation = asyncio.create_task(llm_with_tools.ainvoke(messages, config=config))
@@ -116,6 +121,7 @@ async def chatbot_node(state: AgentState, config: RunnableConfig):
             if generation not in done:
                 raise TimeoutError("Generation deadline exceeded")
             response = generation.result()
+            watch.check(response)
         finally:
             generation.cancel()
             cancelled.cancel()
@@ -153,7 +159,12 @@ async def tools_node(state: AgentState, config: RunnableConfig):
             )
             for call in calls
         ]}
-    return await ToolNode(active_tools).ainvoke(state, config=config)
+    tool_node = ToolNode(active_tools)
+    action = config.get("configurable", {}).get("approved_action")
+    if action is not None and not action.taken:
+        # After a decision the graph continues here first, so this is the decided action.
+        return await action.run(lambda: tool_node.ainvoke(state, config=config))
+    return await tool_node.ainvoke(state, config=config)
 
 
 graph_builder = StateGraph(AgentState)

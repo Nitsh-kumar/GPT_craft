@@ -188,6 +188,12 @@ class AgentApproval(Base):
     model_used = Column(String, nullable=True)
     status = Column(String, default="pending", nullable=False)
     user_feedback = Column(Text, nullable=True)
+    # After approval: "running", then what became of the action. Empty until it starts.
+    outcome = Column(String, nullable=True)
+    result = Column(Text, nullable=True)
+    run_parameters = Column(Text, nullable=True)  # Only if the user changed them.
+    tool_call_id = Column(String, nullable=True)
+    message_id = Column(Integer, nullable=True)  # The user message this action belongs to.
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 

@@ -60,6 +60,7 @@ It runs every test and check, and says clearly when one could not run. PostgreSQ
 | `backend/` | Python agent and API: FastAPI, LangGraph, SQLAlchemy |
 | `frontend/` | Interface: React 19, TypeScript, Vite, Tailwind CSS |
 | `scripts/` | Checks and development helpers |
+| `evals/` | Tests of how well local models do the agent's work |
 | `docs/` | [Status](docs/PROJECT_STATUS.md), [operations](docs/OPERATIONS.md) and [decisions](docs/adr/) |
 | `api/`, `vercel.json` | Deployment of the hosted version |
 | `.agents/`, `.claude/` | Setup for coding agents |

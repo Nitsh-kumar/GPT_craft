@@ -22,6 +22,17 @@ class ChatResponse(BaseModel):
     mode_used: Optional[str] = "standard"
 
 
+class ActionResponse(BaseModel):
+    """An action the user decided about, and what is known about its result."""
+    action_id: str
+    tool_call_id: Optional[str] = None
+    tool: str
+    tier: int
+    parameters: dict
+    status: Literal["running", "completed", "failed", "rejected", "stopped", "not_run", "unknown"]
+    output: Optional[str] = None
+
+
 class MessageResponse(BaseModel):
     id: int
     role: str
@@ -29,6 +40,8 @@ class MessageResponse(BaseModel):
     created_at: datetime
     model_used: Optional[str] = None
     mode_used: Optional[str] = None
+    # On a user message: the decided actions of the turn it started.
+    actions: List[ActionResponse] = []
 
     model_config = ConfigDict(from_attributes=True)
 

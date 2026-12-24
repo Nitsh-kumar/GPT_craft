@@ -4,13 +4,15 @@ import os
 import sys
 import difflib
 import uuid
-import subprocess
 import re
 from pathlib import Path
 from typing import List, Dict, Optional
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
+
+from app.ai.tools.outcomes import NOT_STARTED, STILL_RUNNING, STOPPED
+from app.ai.tools.process import run_command
 
 MAX_TOOL_OUTPUT_CHARS = 4000
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 30
@@ -285,6 +287,11 @@ def _approval_decision(payload: dict) -> dict:
     return {"decision": "reject", "feedback": "Explicit approval required"}
 
 
+def _stop_requested(config: RunnableConfig) -> bool:
+    cancel = config.get("configurable", {}).get("cancel_event")
+    return bool(cancel and cancel.is_set())
+
+
 def _file_state(resolved: Path, content: Optional[bytes]) -> dict:
     """Identify the exact file and content that an approval card was based on."""
     return {
@@ -323,6 +330,7 @@ def _write_unchanged_file(resolved: Path, content: str, mode: str, shown: object
 def edit_workspace_file(
     path: str,
     content: str,
+    config: RunnableConfig,
     mode: str = "write",
     rationale: str = "Modifying workspace file",
 ) -> str:
@@ -418,6 +426,8 @@ def edit_workspace_file(
         # The user chose another path. Its content was never shown, so it must be new.
         shown = _file_state(final_resolved, None)
 
+    if _stop_requested(config):
+        return NOT_STARTED
     try:
         if not _write_unchanged_file(final_resolved, final_content, final_mode, shown):
             return (
@@ -463,12 +473,14 @@ def is_path_within_root(path: Path, root: Path) -> bool:
 @tool
 def run_terminal_command(
     command: str,
+    config: RunnableConfig,
     rationale: str = "Running test/lint command",
     timeout: Optional[int] = None,
 ) -> str:
     """
     Execute a non-interactive shell command inside the workspace project root
     with human-in-the-loop approval, strict 30-second timeout, and output capture.
+    Processes it leaves in the background are ended when it finishes.
     command: shell command line string to execute
     rationale: natural-language explanation of why this command is being run
     timeout: optional execution timeout in seconds (defaults to 30)
@@ -546,25 +558,28 @@ def run_terminal_command(
         except ValueError:
             timeout_seconds = DEFAULT_COMMAND_TIMEOUT_SECONDS
 
-    # Execute non-interactive subprocess with timeout
+    if _stop_requested(config):
+        return NOT_STARTED
     try:
-        proc = subprocess.run(
-            final_command,
-            shell=True,
-            cwd=str(resolved_root),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-        )
-    except subprocess.TimeoutExpired:
-        return f"Error: Command timed out after {timeout_seconds} seconds."
+        done = run_command(final_command, str(resolved_root), timeout_seconds, lambda: _stop_requested(config))
     except Exception as exc:
         return f"Error executing command: {str(exc)}"
 
-    output_lines = [f"Exit code: {proc.returncode}"]
-    stdout_clean = (proc.stdout or "").strip()
-    stderr_clean = (proc.stderr or "").strip()
+    remains = "Anything it had already done remains."
+    if done.left_running:
+        remains = f"{STILL_RUNNING} {remains}"
+    if done.ended_by == "timeout":
+        output_lines = [f"Error: Command timed out after {timeout_seconds} seconds. {remains}"]
+    elif done.ended_by == "stop":
+        output_lines = [f"{STOPPED}. {remains}"]
+    else:
+        output_lines = [f"Exit code: {done.returncode}"]
+        if done.background_ended:
+            output_lines.append("Processes it left running in the background were ended.")
+        elif done.left_running:
+            output_lines.append("A process it left in the background is still running.")
+    stdout_clean = done.stdout.strip()
+    stderr_clean = done.stderr.strip()
 
     if stdout_clean:
         output_lines.append(f"STDOUT:\n{stdout_clean}")

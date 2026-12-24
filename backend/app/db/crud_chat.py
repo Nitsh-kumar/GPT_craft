@@ -1,6 +1,7 @@
 import json
+from datetime import datetime, timezone
 from typing import List, Optional, Any
-from sqlalchemy import delete, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 from app.db.models import (
     AgentApproval,
@@ -51,11 +52,11 @@ class ChatCRUD:
     @staticmethod
     def start_turn(
         db: Session, user_id: int, message: str, conversation_id: Optional[int], thread_id: Optional[str]
-    ) -> Optional[tuple[int, str, bool]]:
+    ) -> Optional[tuple[int, str, bool, int]]:
         """Save a user message, creating the conversation if needed, in one transaction.
 
-        Returns its id, its thread id and whether an open approval was retired, or
-        None if the conversation has been deleted.
+        Returns the conversation's id and thread id, whether an open approval was retired
+        and the message's id, or None if the conversation has been deleted.
         """
         if conversation_id is None:
             conversation = Conversation(user_id=user_id, title=message[:30] + ("..." if len(message) > 30 else ""))
@@ -66,9 +67,12 @@ class ChatCRUD:
             db.rollback()
             return None
         retired = ChatCRUD.supersede_approvals(db, conversation_id)
-        db.add(Message(conversation_id=conversation_id, role="user", content=message))
+        saved = Message(conversation_id=conversation_id, role="user", content=message)
+        db.add(saved)
+        db.flush()
+        message_id = saved.id
         db.commit()
-        return conversation_id, thread_id, retired
+        return conversation_id, thread_id, retired, message_id
 
     @staticmethod
     def get_conversation(db: Session, conversation_id: int) -> Optional[Conversation]:
@@ -121,6 +125,7 @@ class ChatCRUD:
         rationale: str,
         diff: Optional[str] = None,
         model_used: Optional[str] = None,
+        tool_call_id: Optional[str] = None,
     ) -> None:
         """Record the one open approval of a conversation. A used id is never reopened."""
         if not lock_conversation(db, conversation_id, user_id, thread_id):
@@ -137,6 +142,11 @@ class ChatCRUD:
             diff=diff,
             model_used=model_used,
             status="pending",
+            tool_call_id=tool_call_id,
+            message_id=db.scalar(select(func.max(Message.id)).where(
+                Message.conversation_id == conversation_id, Message.role == "user")),
+            # Finer than the database default, to keep the actions of one turn in order.
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
         )
         db.add(approval)
         db.commit()
@@ -171,10 +181,33 @@ class ChatCRUD:
         action_id: str,
         status: str,
         feedback: Optional[str] = None,
+        run_parameters: Optional[dict] = None,
     ) -> bool:
         """Close a pending approval. Only one caller can succeed for a given id. The caller commits."""
         claimed = db.execute(update(AgentApproval).where(
             AgentApproval.id == action_id,
             AgentApproval.status == "pending",
-        ).values(status=status, user_feedback=feedback))
+        ).values(status=status, user_feedback=feedback,
+                 run_parameters=None if run_parameters is None else json.dumps(run_parameters)))
         return claimed.rowcount == 1
+
+    @staticmethod
+    def save_outcome(db: Session, action_id: str, outcome: str, result: Optional[str]) -> None:
+        db.execute(update(AgentApproval).where(AgentApproval.id == action_id)
+                   .values(outcome=outcome, result=result))
+        db.commit()
+
+    @staticmethod
+    def get_decided_actions(db: Session, conversation_id: int) -> List[AgentApproval]:
+        """Every action the user decided about, oldest first."""
+        return db.query(AgentApproval).filter(
+            AgentApproval.conversation_id == conversation_id,
+            AgentApproval.status.in_(("approve", "modify", "reject")),
+            AgentApproval.message_id.is_not(None),
+        ).order_by(AgentApproval.message_id, AgentApproval.created_at).all()
+
+    @staticmethod
+    def get_newest_approval(db: Session, conversation_id: int) -> Optional[AgentApproval]:
+        return db.query(AgentApproval).filter(
+            AgentApproval.conversation_id == conversation_id, AgentApproval.message_id.is_not(None),
+        ).order_by(AgentApproval.message_id.desc(), AgentApproval.created_at.desc()).first()

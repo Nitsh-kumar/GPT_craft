@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 from langchain_core.tools import StructuredTool
 
 from app.ai.mcp.adapter import mcp_tool_to_structured_tool, resolve_capability_tier
-from app.ai.tools.workspace import get_workspace_root
+from app.core.child_env import child_environment
 
 logger = logging.getLogger(__name__)
 
@@ -77,17 +77,14 @@ class MCPConnectionError(MCPError, ConnectionError):
 
 
 def get_backend_dir() -> Path:
-    """Resolves the backend directory to ensure clean subprocess imports."""
-    ws = get_workspace_root()
-    if (ws / "backend").exists() and (ws / "backend").is_dir():
-        return (ws / "backend").resolve()
-    if (ws / "app").exists() and (ws / "app").is_dir():
-        return ws.resolve()
-    # Fallback to current file hierarchy
-    file_dir = Path(__file__).resolve()
-    if len(file_dir.parents) >= 4:
-        return file_dir.parents[3].resolve()
-    return Path.cwd().resolve()
+    """The installed backend. Never the workspace or the current folder, which hold content the agent works on."""
+    return Path(__file__).resolve().parents[3]
+
+
+def rpc_error(error: Any) -> MCPError:
+    """Only the code: a server's own text can repeat its settings."""
+    code = error.get("code") if isinstance(error, dict) else None
+    return MCPError(f"MCP server error (code {code})" if type(code) is int else "MCP server error")
 
 
 class BaseMCPClient:
@@ -134,6 +131,10 @@ class StdioMCPClient(BaseMCPClient):
         super().__init__(server_name=server_name, timeout=timeout)
         self.command = command
         self.args = list(args or [])
+        if env is not None and not (
+            isinstance(env, dict) and all(isinstance(value, str) for value in env.values())
+        ):
+            raise MCPError("'env' must map names to text values")
         self.env = dict(env or {})
         self.cwd = cwd
 
@@ -151,8 +152,21 @@ class StdioMCPClient(BaseMCPClient):
         cmd = self.command.strip()
         if cmd in ("python", "python3", "python.exe") and sys.executable:
             return sys.executable
-        resolved = shutil.which(cmd)
+        resolved = shutil.which(cmd, path=self.env.get("PATH"))
         return resolved if resolved else cmd
+
+    def _environment(self) -> Dict[str, str]:
+        """What programs need to run, plus this server's own `env` block."""
+        python_path = [str(get_backend_dir()), self.env.get("PYTHONPATH")]
+        return {
+            **child_environment(self.env),
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONPATH": os.pathsep.join(part for part in python_path if part),
+        }
+
+    def withheld_settings(self) -> List[str]:
+        """Names, never values, of the backend's variables that this server does not get."""
+        return sorted(set(os.environ) - set(self._environment()))
 
     def connect(self) -> None:
         """Spawns the local MCP stdio subprocess and begins background stdout capture."""
@@ -162,15 +176,7 @@ class StdioMCPClient(BaseMCPClient):
         cmd = self._resolve_command()
         full_cmd = [cmd] + self.args
 
-        # Set up environment with backend on PYTHONPATH
         backend_dir = get_backend_dir()
-        process_env = os.environ.copy()
-        process_env.update(self.env)
-        process_env["PYTHONUNBUFFERED"] = "1"
-        process_env["PYTHONPATH"] = (
-            f"{backend_dir}{os.pathsep}{process_env.get('PYTHONPATH', '')}"
-        )
-
         resolved_cwd = Path(self.cwd).resolve() if self.cwd else backend_dir
 
         try:
@@ -178,16 +184,18 @@ class StdioMCPClient(BaseMCPClient):
                 full_cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                # Not read or shown: it can contain the server's settings, and a full pipe would block it.
+                stderr=subprocess.DEVNULL,
                 cwd=str(resolved_cwd),
-                env=process_env,
+                env=self._environment(),
                 text=True,
                 bufsize=1,
             )
         except Exception as exc:
             raise MCPConnectionError(
-                f"Failed to spawn MCP server '{self.server_name}' with command '{cmd}': {exc}"
-            ) from exc
+                f"Failed to spawn MCP server '{self.server_name}' with command '{cmd}': "
+                f"{getattr(exc, 'strerror', None) or type(exc).__name__}"
+            ) from None
 
         # Flush queue and start background reader thread
         self._queue = queue.Queue()
@@ -273,21 +281,19 @@ class StdioMCPClient(BaseMCPClient):
 
                 if item is None:
                     # Subprocess closed pipe or exited
-                    stderr_msg = ""
-                    if self._process and self._process.stderr:
-                        try:
-                            stderr_msg = self._process.stderr.read().strip()
-                        except Exception:
-                            pass
-                    err_info = f" STDERR: {stderr_msg}" if stderr_msg else ""
+                    try:
+                        code = self._process.wait(timeout=1) if self._process else None
+                    except subprocess.TimeoutExpired:
+                        code = None
+                    reason = f" (exit code {code})" if code is not None else ""
                     raise MCPConnectionError(
-                        f"MCP server '{self.server_name}' process closed stdout unexpectedly.{err_info}"
+                        f"MCP server '{self.server_name}' process closed stdout unexpectedly{reason}."
                     )
 
                 if isinstance(item, Exception):
                     raise MCPConnectionError(
-                        f"Error reading from MCP server '{self.server_name}': {item}"
-                    ) from item
+                        f"Error reading from MCP server '{self.server_name}': {type(item).__name__}"
+                    ) from None
 
                 line = str(item).strip()
                 if not line:
@@ -303,13 +309,7 @@ class StdioMCPClient(BaseMCPClient):
                     # Check for response matching current request id
                     if data.get("id") == req_id:
                         if "error" in data:
-                            err_obj = data["error"]
-                            err_msg = (
-                                err_obj.get("message", str(err_obj))
-                                if isinstance(err_obj, dict)
-                                else str(err_obj)
-                            )
-                            raise MCPError(f"MCP server error: {err_msg}")
+                            raise rpc_error(data["error"])
                         return data.get("result", {})
 
     def initialize(self) -> Dict[str, Any]:
@@ -433,21 +433,17 @@ class SSEMCPClient(BaseMCPClient):
         except httpx.TimeoutException as exc:
             raise MCPTimeoutError(
                 f"HTTP request to MCP server '{self.server_name}' timed out after {self.timeout}s"
-            ) from exc
+            ) from None
         except Exception as exc:
+            # The library's own text can contain the full address or a header value.
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
             raise MCPConnectionError(
-                f"HTTP error communicating with MCP server '{self.server_name}': {exc}"
-            ) from exc
+                f"HTTP error communicating with MCP server '{self.server_name}': {status}"
+            ) from None
 
         if isinstance(data, dict):
             if "error" in data:
-                err_obj = data["error"]
-                err_msg = (
-                    err_obj.get("message", str(err_obj))
-                    if isinstance(err_obj, dict)
-                    else str(err_obj)
-                )
-                raise MCPError(f"MCP server error: {err_msg}")
+                raise rpc_error(data["error"])
             return data.get("result", {})
 
         return {}
@@ -496,50 +492,37 @@ class MCPManager:
     """
 
     def __init__(self, config_path: Optional[Path | str] = None):
-        self.config_path = Path(config_path) if config_path else None
+        self.config_path = Path(config_path) if config_path is not None else None
         self._clients: Dict[str, BaseMCPClient] = {}
         self._tools: Dict[str, StructuredTool] = {}
         self._lock = threading.Lock()
         self._initialized = False
 
-    def find_config_path(self) -> Optional[Path]:
-        """Resolves the active mcp_servers.json path across common project locations."""
-        if self.config_path and self.config_path.exists():
+    def _explicit_config_path(self) -> Optional[Path]:
+        """The file a person chose: in the constructor, else in MCP_SERVERS_CONFIG_PATH."""
+        if self.config_path is not None:
             return self.config_path
+        env_path = os.getenv("MCP_SERVERS_CONFIG_PATH", "").strip()
+        return Path(env_path).resolve() if env_path else None
 
-        env_path = os.getenv("MCP_SERVERS_CONFIG_PATH")
-        if env_path:
-            p = Path(env_path).resolve()
-            if p.exists():
-                return p
-
-        # Check relative to backend dir
-        backend_dir = get_backend_dir()
-        candidate = backend_dir / "mcp_servers.json"
-        if candidate.exists():
-            return candidate
-
-        # Check relative to cwd
-        cwd_candidate = Path.cwd() / "mcp_servers.json"
-        if cwd_candidate.exists():
-            return cwd_candidate
-
-        # Check relative to repo root
-        ws = get_workspace_root()
-        ws_candidate = ws / "backend" / "mcp_servers.json"
-        if ws_candidate.exists():
-            return ws_candidate
-
-        return candidate  # Default expected target
+    def find_config_path(self) -> Path:
+        """The chosen file, else the one of the installed backend. This file starts programs: search nowhere else."""
+        return self._explicit_config_path() or get_backend_dir() / "mcp_servers.json"
 
     def load_config(self, path: Optional[Path | str] = None) -> Dict[str, Any]:
         """
         Parses mcp_servers.json into a dictionary of server configurations.
-        Returns an empty server mapping if the configuration file is absent or empty.
+        A chosen file that is missing is an error. Without a choice, no file means no servers.
         """
-        target_path = Path(path) if path else self.find_config_path()
-        if not target_path or not target_path.exists():
-            return {"mcpServers": {}}
+        explicit = Path(path) if path is not None else self._explicit_config_path()
+        target_path = explicit or self.find_config_path()
+        if not target_path.is_file():
+            if explicit is None:
+                return {"mcpServers": {}}
+            message = f"The MCP server configuration '{target_path}' does not exist or is not a file. No MCP server was started from it."
+            # Logged here because the agent continues without these tools when this raises.
+            logger.error(message)
+            raise MCPError(message)
 
         try:
             with open(target_path, "r", encoding="utf-8") as f:
@@ -586,48 +569,50 @@ class MCPManager:
         )
         tier = resolve_capability_tier(config.get("tier"))
 
-        client: BaseMCPClient
-        if transport == "stdio":
-            command = config.get("command", "python")
-            args = config.get("args", [])
-            env = config.get("env", {})
-            cwd = config.get("cwd")
-            client = StdioMCPClient(
-                server_name=name,
-                command=command,
-                args=args,
-                env=env,
-                cwd=cwd,
-                timeout=effective_timeout,
-            )
-        elif transport == "sse":
-            url = config.get("url", "")
-            headers = config.get("headers", {})
-            client = SSEMCPClient(
-                server_name=name,
-                url=url,
-                timeout=effective_timeout,
-                headers=headers,
-            )
-        else:
-            logger.warning(
-                "Unsupported MCP transport '%s' for server '%s'. Skipping.",
-                transport,
-                name,
-            )
-            return []
-
+        client: Optional[BaseMCPClient] = None
         # Connect and list tools with fault tolerance
         try:
+            if transport == "stdio":
+                client = StdioMCPClient(
+                    server_name=name,
+                    command=config.get("command", "python"),
+                    args=config.get("args", []),
+                    env=config.get("env"),
+                    cwd=config.get("cwd"),
+                    timeout=effective_timeout,
+                )
+            elif transport == "sse":
+                client = SSEMCPClient(
+                    server_name=name,
+                    url=config.get("url", ""),
+                    timeout=effective_timeout,
+                    headers=config.get("headers", {}),
+                )
+            else:
+                logger.warning(
+                    "Unsupported MCP transport '%s' for server '%s'. Skipping.",
+                    transport,
+                    name,
+                )
+                return []
             client.connect()
             tools_list = client.list_tools()
         except Exception as exc:
             logger.warning(
                 "Failed to connect or discover tools from MCP server '%s': %s",
                 name,
-                exc,
+                # Other errors can repeat a value from the configuration.
+                exc if isinstance(exc, MCPError) else type(exc).__name__,
             )
-            client.close()
+            if isinstance(client, StdioMCPClient):
+                logger.warning(
+                    "MCP server '%s' did not get these settings of the backend. If it needs one, "
+                    "add it to the server's 'env' block: %s",
+                    name,
+                    ", ".join(client.withheld_settings()),
+                )
+            if client:
+                client.close()
             return []
 
         discovered_tools: List[StructuredTool] = []
@@ -646,7 +631,7 @@ class MCPManager:
                     "Failed to adapt tool '%s' from MCP server '%s': %s",
                     tool_info.get("name"),
                     name,
-                    exc,
+                    type(exc).__name__,
                 )
 
         self._clients[name] = client

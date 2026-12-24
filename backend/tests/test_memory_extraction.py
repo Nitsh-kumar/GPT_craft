@@ -1,0 +1,163 @@
+"""Which sentences become a stored fact about the user, and which do not."""
+import pytest
+
+from app.db.session import SessionLocal
+from app.services.memory import MemoryService
+
+SAVED = [
+    # Requests to remember something
+    ("Remember that I prefer metric units.", "I prefer metric units", "preference"),
+    ("Please remember that my sister's name is Ingrid.", "my sister's name is Ingrid", "preference"),
+    ("Please remember my working hours are 9 to 3.", "my working hours are 9 to 3", "preference"),
+    ("please remember i'm vegetarian", "i'm vegetarian", "preference"),
+    ("Could you remember that I prefer metric units?", "I prefer metric units", "preference"),
+    ("Can you please remember that we deploy on Thursdays?", "we deploy on Thursdays", "preference"),
+    ("Can you remember that I live in Oslo", "I live in Oslo", "preference"),
+    ("Would you remember that the office is closed on Mondays?", "the office is closed on Mondays", "preference"),
+    ("I'd like you to remember that I have two cats.", "I have two cats", "preference"),
+    ("Keep in mind that I only have an hour a day.", "I only have an hour a day", "preference"),
+    ("Please keep in mind that English is not my first language.", "English is not my first language", "preference"),
+    ("Don't forget that my exam is on 4 June.", "my exam is on 4 June", "preference"),
+    ("Please don’t forget that I’m left-handed.", "I'm left-handed", "preference"),
+    ("Do not forget that our budget is 500 euros.", "our budget is 500 euros", "preference"),
+    ("Note that I use a screen reader.", "I use a screen reader", "preference"),
+    ("Remember: I don't eat pork.", "I don't eat pork", "preference"),
+    ("Hi! Please remember that I use Python 3.14 at work.", "I use Python 3.14 at work", "tech_stack"),
+    ("Remember that our backend runs on Node.js and Postgres.", "our backend runs on Node.js and Postgres", "tech_stack"),
+    ("Thanks. Also, remember that our APIs return JSON.", "our APIs return JSON", "tech_stack"),
+    ("Remember that my main branch is called \"trunk\".", 'my main branch is called "trunk"', "preference"),
+    ("Please remember that I use Rust and tell me about lifetimes.", "I use Rust", "preference"),
+    ("Remember that I prefer short answers. What is a monad?", "I prefer short answers", "preference"),
+    ("Hello!\n\nPlease remember that I am training for a marathon.", "I am training for a marathon", "preference"),
+    ("Remember that I love capital cities.", "I love capital cities", "preference"),
+    ("Please remember this: my son is called Emil.", "my son is called Emil", "preference"),
+    ("Hey, could you please keep in mind that I'm colour blind?", "I'm colour blind", "preference"),
+    ("Kindly remember that we write dates as day, month, year.", "we write dates as day, month, year", "preference"),
+    ("Remember that Anna is our project lead.", "Anna is our project lead", "preference"),
+    ("Bear in mind that my laptop has 8 GB of memory.", "my laptop has 8 GB of memory", "preference"),
+    ("Remember our database is read-only on weekends!", "our database is read-only on weekends", "tech_stack"),
+    ("Don't forget I don't drink coffee, thanks", "I don't drink coffee", "preference"),
+    ("Please remember that you should answer me in Danish.", "you should answer me in Danish", "preference"),
+    # Plain statements
+    ("I prefer tabs over spaces.", "I prefer tabs over spaces", "preference"),
+    ("By the way, I prefer answers without emojis.", "I prefer answers without emojis", "preference"),
+    ("My stack is Django and Vue.", "My stack is Django and Vue", "tech_stack"),
+    ("my tech stack is mostly python and react", "my tech stack is mostly python and react", "tech_stack"),
+    ("I am a data scientist at a small hospital.", "I am a data scientist at a small hospital", "tech_stack"),
+    ("Hi, I'm a high school teacher. Can you help me plan a lesson?", "I'm a high school teacher", "tech_stack"),
+    ("I work as a translator.", "I work as a translator", "tech_stack"),
+    ("My project is called Blue Heron.", "My project is called Blue Heron", "project"),
+    ("My project name is Tidepool.", "My project name is Tidepool", "project"),
+    ("I am building a recipe app for my family.", "I am building a recipe app for my family", "project"),
+    ("I really prefer working examples to long explanations.",
+     "I really prefer working examples to long explanations", "preference"),
+    ("I usually prefer trains to planes.", "I usually prefer trains to planes", "preference"),
+    ("My stack is Elixir with Phoenix.", "My stack is Elixir with Phoenix", "tech_stack"),
+    ("I'm a freelance photographer and I travel a lot.", "I'm a freelance photographer and I travel a lot", "tech_stack"),
+    ("I am a complete beginner.", "I am a complete beginner", "tech_stack"),
+    ("My project is a weather station for schools.", "My project is a weather station for schools", "project"),
+    ("I'm building my own bookshelf from oak.", "I'm building my own bookshelf from oak", "project"),
+    ("I build mobile apps for clients.", "I build mobile apps for clients", "project"),
+]
+
+NOT_SAVED = [
+    # Questions, also about the past
+    "Can you remember what I said about my boss?",
+    "Do you remember the capital of France?",
+    "Do you remember that I prefer tea?",
+    "Can you remember my name?",
+    "Can you remember that restaurant I mentioned?",
+    "Could you remember if we talked about this?",
+    "Remember that trip we planned?",
+    "Remember that time we fixed the printer.",
+    "Remember I told you about my interview?",
+    "How do I remember that a noun is feminine?",
+    "What should I keep in mind that beginners forget?",
+    "Am I right that I am a teacher in the eyes of the law?",
+    "I am a developer, right?",
+    # Reported speech, quotes, pasted text, code
+    "She told me to remember that the door sticks.",
+    "My coach always says remember that rest is training.",
+    "He said \"please remember that I prefer window seats\" and left.",
+    "“Remember that I am a king. I prefer gold,” he shouted.",
+    "> Remember that I prefer tea.\nWhat does this reply mean?",
+    "Why does this fail?\n```python\n# Remember that I prefer spaces\n# My stack is Python\n```",
+    "Summarise this email:\nHi team,\nPlease remember that our office moves in May. I prefer Tuesdays.",
+    "Translate this into French. I am a nurse and I prefer night shifts.",
+    "What do you think of this letter?\n\nI am a teacher with ten years of experience.\nI prefer small classes.",
+    "Dear Ms Holm, thank you for your time. I am a designer from Malmo.",
+    # Negations
+    "Don't remember this: I am a nurse.",
+    "Please do not remember that I like jazz.",
+    "Remember that I like jazz. Actually, don't save that.",
+    "You don't need to remember that I was late.",
+    # Titles
+    "Remember the Titans is a good film.",
+    "Who sang Remember My Name?",
+    "Remember Me is my favourite Pixar song.",
+    # Conditions and invented situations
+    "If I ask twice, remember that I am in a hurry.",
+    "Remember that I want tea if it rains.",
+    "Imagine I am a pirate.",
+    "Act as my interviewer. I am a developer with no experience.",
+    # Statements that are not lasting facts
+    "I am a bit tired.",
+    "I'm a little lost here.",
+    "I am a huge mess today.",
+    "I am building up to a question.",
+    "I'm building on what you said.",
+    "I prefer not to say.",
+    "I prefer the second one.",
+    "I prefer that.",
+    "My stack is broken again.",
+    "My stack is overflowing in this recursive function.",
+    "My project is late.",
+    "My project is a disaster.",
+    "I'm building a Docker image and it fails.",
+    # Things that must never be stored
+    "Remember that my password is hunter2.",
+    "Please remember my wifi password: maple-tree-42",
+    "Remember that my API key is abc123.",
+    "Remember that the door code is 4821.",
+    "Remember that Tr0ub4dor&3 is what I type at work.",
+    "My bank card PIN. Remember that it is 4821.",
+    "Remember that my card number is 4000 1234 5678 9010.",
+    "Remember that I use " + "sk-" + "a1B2" * 10 + " for billing.",
+]
+
+
+@pytest.mark.parametrize("text, content, category", SAVED)
+def test_clear_statement_or_request_is_saved(text, content, category):
+    assert MemoryService.extract_memories_from_text(text) == [{"content": content, "category": category}]
+
+
+@pytest.mark.parametrize("text", NOT_SAVED)
+def test_anything_else_is_not_saved(text):
+    assert MemoryService.extract_memories_from_text(text) == []
+
+
+def test_several_facts_in_one_message_are_saved_once_each():
+    text = "I prefer dark mode. My stack is Python. Remember that I prefer dark mode."
+    contents = [item["content"] for item in MemoryService.extract_memories_from_text(text)]
+    assert contents == ["I prefer dark mode", "My stack is Python"]
+
+
+def test_long_messages_are_read_quickly():
+    for text in ("remember that " * 20_000, "\"" * 50_000, "hi " * 50_000, "I am a " + "very " * 50_000, "my " * 50_000):
+        assert MemoryService.extract_memories_from_text(text) == []
+
+
+@pytest.mark.parametrize("query, tech_first", [
+    ("Is the capital of Norway expensive?", False),
+    ("Which APIs do we expose?", True),
+    ("Is this react-based?", True),
+])
+def test_ranking_matches_technology_as_whole_words(client, query, tech_first):
+    res = client.post("/auth/register", json={
+        "name": "Rank", "email": "rank@example.com", "password": "password123"})
+    user_id = res.json()["user"]["id"]
+    with SessionLocal() as db:
+        MemoryService.add_memory(db, user_id, "Uses Django", category="tech_stack")
+        MemoryService.add_memory(db, user_id, "Likes long walks", category="preference")
+        ranked = MemoryService.get_relevant_memories(db, user_id, query)
+    assert (ranked[0] == "Uses Django") is tech_first

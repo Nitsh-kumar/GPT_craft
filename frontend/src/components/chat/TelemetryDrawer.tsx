@@ -8,6 +8,7 @@ import {
   Copy,
   AlertCircle,
   CheckCircle2,
+  CircleStop,
   Clock,
   HelpCircle,
   Loader2,
@@ -28,6 +29,8 @@ export interface TelemetryDrawerProps {
   actions?: AgentActionTelemetry[];
   isStreaming?: boolean;
   awaitingApproval?: boolean;
+  /** The reply did not reach its end. */
+  interrupted?: boolean;
   defaultExpanded?: boolean;
   className?: string;
 }
@@ -38,7 +41,11 @@ const OPEN_STATE: Record<OpenActionState, { label: string; className: string }> 
   running: { label: 'Running', className: 'border-accent/30 bg-accent/10 text-accent' },
   waiting: { label: 'Waiting for approval', className: 'border-warn/30 bg-warn/15 text-warn' },
   unknown: { label: 'Result unknown', className: 'border-warn/30 bg-warn/15 text-warn' },
+  stopped: { label: 'Stopped', className: 'border-warn/30 bg-warn/15 text-warn' },
+  not_run: { label: 'Not run', className: 'border-line bg-sunken text-ink-2' },
 };
+// What needs the reader's attention first, when actions of one reply ended differently.
+const BY_URGENCY = ['unknown', 'running', 'stopped', 'not_run'] as const;
 
 // The dot moves, not the text: fading text would become hard to read.
 const LiveDot = () => <span aria-hidden className="mr-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-current align-middle" />;
@@ -48,6 +55,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
   actions: reportedActions = NO_ACTIONS,
   isStreaming = false,
   awaitingApproval = false,
+  interrupted = false,
   defaultExpanded = false,
   className,
 }) => {
@@ -68,12 +76,11 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
     ? 'waiting'
     : isStreaming
       ? 'running'
-      : openStates.includes('unknown')
-        ? 'unknown'
-        : null;
+      : BY_URGENCY.find((state) => openStates.includes(state)) ?? (interrupted && !totalActions ? 'stopped' : null);
   const isRunning = overall === 'running';
-  // An unknown result needs a look, so it opens unless the reader closed it.
-  const isExpanded = readerChoice ?? (openedAtFirst || overall === 'unknown');
+  // These need a look, so the details open unless the reader closed them.
+  const needsLook = totalActions > 0 && (overall === 'unknown' || overall === 'stopped' || overall === 'not_run');
+  const isExpanded = readerChoice ?? (openedAtFirst || needsLook);
 
   const hasFailures = actions.some(
     (a) => detectActionStatus(a).isError && a.status !== 'aborted'
@@ -113,6 +120,8 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
           <div className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-raised border border-line">
             {isRunning ? (
               <Loader2 size={12} className="animate-spin text-accent" />
+            ) : overall === 'stopped' || overall === 'not_run' ? (
+              <CircleStop size={12} className="text-warn" />
             ) : overall ? (
               <HelpCircle size={12} className="text-warn" />
             ) : hasFailures ? (
@@ -318,7 +327,17 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
                         </div>
                       )}
 
-                      {openState === 'unknown' && (
+                      {openState === 'stopped' && action.output === undefined && (
+                        <p className="mt-2 text-xs leading-relaxed text-ink-2">
+                          The reply was stopped before a result arrived. This action only reads.
+                        </p>
+                      )}
+                      {openState === 'not_run' && action.output === undefined && (
+                        <p className="mt-2 text-xs leading-relaxed text-ink-2">
+                          The reply was stopped before you were asked. This action was not run.
+                        </p>
+                      )}
+                      {openState === 'unknown' && action.output === undefined && (
                         <p className="mt-2 text-xs leading-relaxed text-ink-2">
                           The connection ended before the result arrived. This action may or may not have finished. Check before you try it again.
                         </p>
@@ -354,7 +373,7 @@ export const TelemetryDrawer: React.FC<TelemetryDrawerProps> = ({
                           <div
                             className={cn(
                               'rounded border bg-sunken p-2.5 font-mono text-[11px] leading-relaxed overflow-x-auto max-h-48',
-                              statusInfo.isError
+                              statusInfo.isError && !openState
                                 ? 'border-danger/30 text-danger/95'
                                 : 'border-line text-ink-2'
                             )}

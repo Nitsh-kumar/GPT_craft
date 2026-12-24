@@ -3,7 +3,7 @@ import { test, expect, type Locator, type Page } from '@playwright/test';
 
 // Offline checks for defects seen in the chat screen. Every API answer is mocked.
 type Theme = 'light' | 'dark';
-type History = Array<{ role: 'user' | 'assistant'; content: string }>;
+type History = Array<{ role: 'user' | 'assistant'; content: string; actions?: unknown[] }>;
 
 const DONE = 'event: done\ndata: {"status":"completed","conversationId":"1","modelUsed":"test/model","modeUsed":"agent"}\n\n';
 const sse = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -1157,3 +1157,72 @@ for (const [width, height] of [[450, 300], [640, 360]]) {
     await expectClickable(page, page.getByRole('button', { name: 'More below' }));
   });
 }
+
+test.describe('what became of an approved action', () => {
+  const stored = (status: string, output: string | null = null) => ({
+    action_id: 'act_1', tool_call_id: 'c1', tool: 'run_terminal_command', tier: 2, parameters: { command: 'make' }, status, output,
+  });
+  const LABELS = { stopped: 'Stopped', not_run: 'Not run', unknown: 'Result unknown', completed: 'Completed' };
+
+  for (const [status, label] of Object.entries(LABELS)) {
+    test(`${status} is shown when the chat is opened again`, async ({ page }) => {
+      await open(page, { history: [{ role: 'user', content: 'Go', actions: [stored(status, `Recorded: ${status}`)] }] });
+      await openSaved(page);
+      await expect(page.getByTestId('telemetry-status-badge')).toHaveText(label);
+      await expect(page.getByText('Generation interrupted')).toBeVisible();
+      if (status === 'completed') await page.getByTestId('telemetry-drawer-toggle').click();
+      await expect(page.getByText(`Recorded: ${status}`)).toBeVisible();
+    });
+  }
+
+  /** Approves a command, presses Stop, and lets the server answer the questions about it in turn. */
+  async function stopDuring(page: Page, answers: Array<unknown[] | null>, held = false) {
+    await open(page);
+    const stream = await controlStream(page);
+    await page.route('**/chat/1/history', (r) => {
+      const actions = answers.length > 1 ? answers.shift() : answers[0];
+      return actions === null || actions === undefined ? r.fulfill({ status: 500, json: {} })
+        : r.fulfill({ json: [{ id: 1, role: 'user', content: 'Do it', created_at: '2026-01-01T00:00:00Z', actions }] });
+    });
+    await page.goto('/chat');
+    await send(page, 'Do it', true);
+    await stream.feed(sse('action_call', { actionId: 'c1', tool: 'run_terminal_command', args: { command: 'make' }, tier: 2 }));
+    await stream.feed(sse('approval_required', command({ parameters: { command: 'make' } })));
+    await stream.end('interrupted');
+    if (held) await stream.hold();
+    await page.getByTestId('approval-approve-btn').click();
+    await page.getByTestId('stop-button').click();
+  }
+
+  test('Stop shows the recorded outcome once it is known', async ({ page }) => {
+    await stopDuring(page, [[stored('running')], [stored('running')], [stored('stopped', 'Stopped before it finished.')]]);
+    await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Stopped');
+    await expect(page.getByTestId('telemetry-actions-count')).toHaveText('1 tool call');
+    await expect(page.getByText('Stopped before it finished.')).toBeVisible();
+    await expect(page.getByTestId('chat-input')).toBeEnabled();
+  });
+
+  test('Stop without an answer from the server claims nothing', async ({ page }) => {
+    await stopDuring(page, [null]);
+    await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Result unknown');
+    await expect(page.getByTestId('chat-error-banner')).toContainText('Could not check');
+    await expect(page.getByText('Aborted')).toHaveCount(0);
+  });
+
+  test('a decision that did not arrive before Stop is not claimed to have done nothing', async ({ page }) => {
+    await stopDuring(page, [[]], true);
+    await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Result unknown');
+    await expect(page.getByTestId('chat-input')).toBeEnabled();
+  });
+
+  test('Stop before anything was approved says that the command was not run', async ({ page }) => {
+    await open(page);
+    const stream = await controlStream(page);
+    await page.goto('/chat');
+    await send(page, 'Do it', true);
+    await stream.feed(sse('action_call', { actionId: 'c1', tool: 'run_terminal_command', args: { command: 'make' }, tier: 2 }));
+    await page.getByTestId('stop-button').click();
+    await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Not run');
+    await expect(page.getByText('This action was not run.')).toBeVisible();
+  });
+});

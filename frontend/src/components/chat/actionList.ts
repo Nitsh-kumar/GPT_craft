@@ -54,14 +54,16 @@ export function markUnfinishedUnknown(message: Message): Message {
   };
 }
 
-export type OpenActionState = 'running' | 'waiting' | 'unknown';
+export type OpenActionState = 'running' | 'waiting' | 'unknown' | 'stopped' | 'not_run';
 
-/** State of an action without a result, or null when it has one. */
+/** State of an action that did not simply finish, or null when it did. */
 export function openActionState(
-  action: AgentActionTelemetry,
+  action: AgentActionTelemetry & { outcome?: string },
   { live, awaitingApproval }: { live: boolean; awaitingApproval: boolean }
 ): OpenActionState | null {
   if (action.status === 'unknown') return 'unknown';
+  if (action.outcome === 'stopped' || action.outcome === 'not_run') return action.outcome;
+  if (action.outcome === 'running') return 'running';
   if (!isUnfinished(action)) return null;
   if (awaitingApproval) return 'waiting';
   return live ? 'running' : 'unknown';

@@ -142,6 +142,7 @@ export const MessageBubble = memo(function MessageBubble({
           actions={message.actions}
           isStreaming={isStreaming}
           awaitingApproval={hasApproval && !message.approvalRequired?.answerUnknown}
+          interrupted={isInterrupted}
           defaultExpanded={isStreaming}
           className="mb-3"
         />

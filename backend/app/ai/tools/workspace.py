@@ -12,7 +12,9 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
 from app.ai.tools.outcomes import NOT_STARTED, REMAINS, STILL_RUNNING, STOPPED
+from app.ai.tools.private_files import PrivateFile, ReadableFiles, private_message, private_reason
 from app.ai.tools.process import run_command
+from app.core.config import get_settings
 
 MAX_TOOL_OUTPUT_CHARS = 4000
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 30
@@ -117,6 +119,7 @@ def truncate_tool_output(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
 def read_workspace_file(path: str, start_line: int = 1, end_line: int = 200, max_lines: Optional[int] = None) -> str:
     """
     Read lines from a text file within the workspace repository.
+    Private files, such as .env files, keys and databases, are not read.
     path: relative path to the file within workspace root
     start_line: 1-indexed starting line number (inclusive)
     end_line: 1-indexed ending line number (inclusive)
@@ -136,8 +139,11 @@ def read_workspace_file(path: str, start_line: int = 1, end_line: int = 200, max
         return f"Error: '{path}' is not a regular file."
 
     try:
-        with open(resolved, "r", encoding="utf-8", errors="replace") as f:
+        root = get_workspace_root()
+        with io.TextIOWrapper(ReadableFiles(root).open(root / path), encoding="utf-8", errors="replace") as f:
             lines = f.readlines()
+    except PrivateFile as reason:
+        return private_message(path, reason)
     except Exception as exc:
         return f"Error: Could not read file '{path}': {str(exc)}"
 
@@ -174,6 +180,9 @@ def list_workspace_directory(path: str = ".") -> str:
     if not resolved.is_dir():
         return f"Error: '{path}' is not a directory."
 
+    if reason := private_reason(get_workspace_root() / path, get_workspace_root()):
+        return private_message(path, reason)
+
     try:
         entries = sorted(list(resolved.iterdir()), key=lambda p: (not p.is_dir(), p.name.lower()))
     except Exception as exc:
@@ -206,6 +215,7 @@ def list_workspace_directory(path: str = ".") -> str:
 def search_workspace_symbols(query: str, config: RunnableConfig, path: str = ".") -> str:
     """
     Search text files under path for case-insensitive occurrences of query.
+    Private files, such as .env files, keys and databases, are not searched.
     query: string or symbol name to search for
     path: relative directory path to search within (default '.')
     """
@@ -218,15 +228,26 @@ def search_workspace_symbols(query: str, config: RunnableConfig, path: str = "."
         return f"Error: Path '{path}' not found."
 
     root = get_workspace_root()
+    if reason := private_reason(root / path, root):
+        return private_message(path, reason)
+    readable = ReadableFiles(root)
     matches = []
+    private = []
     query_lower = query.lower()
 
     cancel = config.get("configurable", {}).get("cancel_event")
     remaining = 4 * 1024 * 1024
     visited = 0
 
+    def answer(text: str) -> str:
+        if private:
+            more = f" and {len(private) - 10} more" if len(private) > 10 else ""
+            text = (f"Not searched, because they are private: {', '.join(private[:10])}{more}. "
+                    f"Ask the user if you need something from them.\n{text}")
+        return truncate_tool_output(text)
+
     def partial(reason: str) -> str:
-        return truncate_tool_output(f"Partial results ({reason})\n" + "\n".join(matches))
+        return answer(f"Partial results ({reason})\n" + "\n".join(matches))
 
     pending = [resolved]
     while pending:
@@ -237,6 +258,9 @@ def search_workspace_symbols(query: str, config: RunnableConfig, path: str = "."
             if entry.is_symlink() or not entry.resolve().is_relative_to(root):
                 continue
             if entry.is_dir():
+                if private_reason(entry, root):
+                    private.append(f"{entry.relative_to(root).as_posix()}/")
+                    continue
                 with os.scandir(entry) as children:
                     for child in children:
                         if cancel and cancel.is_set():
@@ -249,7 +273,7 @@ def search_workspace_symbols(query: str, config: RunnableConfig, path: str = "."
                 continue
             if not entry.is_file() or entry.suffix.lower() in IGNORED_FILE_EXTENSIONS:
                 continue
-            with entry.open("rb") as handle:
+            with readable.open(entry) as handle:
                 line_number = 0
                 while remaining:
                     line = handle.readline(min(remaining, 65536))
@@ -268,13 +292,15 @@ def search_workspace_symbols(query: str, config: RunnableConfig, path: str = "."
                             return partial("match limit")
                 if not remaining:
                     return partial("byte limit")
+        except PrivateFile:
+            private.append(entry.relative_to(root).as_posix())
         except OSError:
             continue
 
     if not matches:
-        return f"No matches found for '{query}' in '{path}'."
+        return answer(f"No matches found for '{query}' in '{path}'.")
 
-    return truncate_tool_output("\n".join(matches))
+    return answer("\n".join(matches))
 
 
 def _approval_decision(payload: dict) -> dict:
@@ -380,6 +406,8 @@ def edit_workspace_file(
             lineterm="\n",
         )
     )
+    # The diff goes to the approval card only, also for a private file: the user must see
+    # what would be lost. Never put old content into what this tool returns to the model.
     diff_text = "".join(diff_lines) if diff_lines else "(No textual changes)"
 
     action_id = f"act_{uuid.uuid4().hex[:8]}"
@@ -470,6 +498,19 @@ def is_path_within_root(path: Path, root: Path) -> bool:
             return False
 
 
+def _command_limit(asked: Optional[int] = None) -> int:
+    """Seconds a command may take: what the model asks for, up to the owner's limit."""
+    try:
+        limit = int(os.getenv("GPTCRAFT_COMMAND_TIMEOUT", ""))
+    except ValueError:
+        limit = 0
+    if limit <= 0:
+        limit = DEFAULT_COMMAND_TIMEOUT_SECONDS
+    # A reply that reaches its own time limit stops its command, so more cannot be promised.
+    limit = min(limit, get_settings().generation_timeout_seconds)
+    return min(asked, limit) if asked and asked > 0 else limit
+
+
 @tool
 def run_terminal_command(
     command: str,
@@ -479,31 +520,53 @@ def run_terminal_command(
 ) -> str:
     """
     Execute a non-interactive shell command inside the workspace project root
-    with human-in-the-loop approval, strict 30-second timeout, and output capture.
+    with human-in-the-loop approval, a time limit, and output capture.
     Programs it leaves in the background are ended when it finishes, if they can be found.
     command: shell command line string to execute
     rationale: natural-language explanation of why this command is being run
-    timeout: optional execution timeout in seconds (defaults to 30)
+    timeout: optional time limit in seconds; it cannot exceed the limit set by the owner (normally 30)
     """
+    limit = _command_limit(timeout)
     action_id = f"act_{uuid.uuid4().hex[:8]}"
     interrupt_payload = {
         "actionId": action_id,
         "tool": "run_terminal_command",
         "tier": 2,
-        "parameters": {"command": command},
+        "parameters": {
+            "command": command,
+            **({"timeout": limit} if limit != DEFAULT_COMMAND_TIMEOUT_SECONDS else {}),
+        },
         "rationale": rationale,
+        # Comes back with the decision. The setting may have changed since the card was shown.
+        "shownFile": {"timeout": limit},
     }
 
     resume_payload = _approval_decision(interrupt_payload)
+    if resume_payload["decision"] != "reject" and not resume_payload.get("shownFile"):
+        # A card stored by an earlier version did not show its limit. Ask again with a complete
+        # one. Do this always: the answers are matched to the questions by their order.
+        changed = resume_payload.get("modifiedParams") or {}
+        command = str(changed.get("command", command))
+        interrupt_payload["parameters"]["command"] = command
+        resume_payload = _approval_decision(interrupt_payload)
     decision = resume_payload["decision"]
     if decision == "reject":
         feedback = resume_payload.get("feedback") or "Action rejected by user"
         return f"Action rejected by user. Feedback: {feedback}"
 
     final_command = command
+    shown_limit = (resume_payload.get("shownFile") or {}).get("timeout", DEFAULT_COMMAND_TIMEOUT_SECONDS)
+    # The owner may have changed the setting since then. The stricter limit applies.
+    timeout_seconds = min(shown_limit, limit)
+    was_lowered = timeout_seconds < shown_limit
     if decision == "modify":
         modified_params = resume_payload.get("modifiedParams") or {}
         final_command = modified_params.get("command", final_command)
+        if "timeout" in modified_params:
+            highest, was_lowered = _command_limit(), False
+            timeout_seconds = modified_params["timeout"]
+            if type(timeout_seconds) is not int or not 0 < timeout_seconds <= highest:
+                return f"Error: The time limit must be a whole number from 1 to {highest} seconds. Nothing was run."
 
     if not final_command or not str(final_command).strip():
         return "Error: Command cannot be empty."
@@ -550,14 +613,6 @@ def run_terminal_command(
             except (ValueError, AttributeError):
                 return f"Error: Access denied: absolute path '{clean}' is outside workspace root."
 
-    # Timeout resolution (default 30 seconds, configurable via param or env)
-    timeout_seconds = timeout
-    if timeout_seconds is None or timeout_seconds <= 0:
-        try:
-            timeout_seconds = int(os.getenv("GPTCRAFT_COMMAND_TIMEOUT", str(DEFAULT_COMMAND_TIMEOUT_SECONDS)))
-        except ValueError:
-            timeout_seconds = DEFAULT_COMMAND_TIMEOUT_SECONDS
-
     if _stop_requested(config):
         return NOT_STARTED
     try:
@@ -576,6 +631,9 @@ def run_terminal_command(
             output_lines.append("Programs that were found still running in the background were ended.")
         elif done.left_running:
             output_lines[0] += f". {STILL_RUNNING}"
+    if was_lowered:
+        output_lines.append(f"The time limit was {timeout_seconds} seconds, not the {shown_limit} seconds shown, "
+                            "because the setting was lowered in the meantime.")
     stdout_clean = done.stdout.strip()
     stderr_clean = done.stderr.strip()
 

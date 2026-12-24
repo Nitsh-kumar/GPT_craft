@@ -22,6 +22,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable, NamedTuple, Optional
 
+from app.core.child_env import child_environment
+
 MAX_CAPTURED_BYTES = 1024 * 1024
 POLL_SECONDS = 0.05
 END_GRACE_SECONDS = 1.0  # Between asking processes to end and forcing them.
@@ -288,7 +290,7 @@ def run_command(command: str, cwd: str, timeout: float, stopped: Callable[[], bo
     """Run a command to its end, until `stopped` answers True, or until the time limit."""
     processes = WindowsProcesses() if sys.platform == "win32" else PosixProcesses()
     try:
-        process = subprocess.Popen(command, shell=True, cwd=cwd, stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(command, shell=True, cwd=cwd, env=child_environment(), stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, **processes.options)
         outputs = [_Output(process.stdout), _Output(process.stderr)]
         try:

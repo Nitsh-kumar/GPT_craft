@@ -13,8 +13,8 @@ GPTCraft is becoming an app that people install on a Mac or Windows PC ([ADR 000
 ## Works today: the web version
 
 **Chat**
-- Replies appear as they are written and can be stopped. A reply that breaks off is marked as interrupted, also when the provider closes the connection without an error but never says that the reply is complete. The text of an interrupted reply is not saved.
-- Each message reaches the model once and in order. The model gets the newest 10 messages.
+- Replies appear as they are written and can be stopped. A reply that breaks off is marked as interrupted, also when the provider closes the connection without an error but never says that the reply is complete. The text of an interrupted reply is not saved. An answer that was cut, for example at its maximum length, is saved with a note that says why. Actions in a reply that was cut are never run or offered for approval.
+- Each message reaches the model once and in order. The model always gets the message it is answering, then the newest messages and steps that fit: 10 messages in total and about 6,000 estimated tokens besides that message. Only a newest step with many tool calls can hold more messages. Long results are shortened, and the model is told when something was left out.
 - Conversations are saved, can be continued and deleted. Deleting one also deletes its saved agent state and approvals.
 - Two models through Groq, GPT-OSS 20B and 120B. A provider error is shown as an error, never as an invented reply.
 - Custom instructions and remembered facts, stored in the database and matched with fixed rules.

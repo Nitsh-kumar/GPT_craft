@@ -6,6 +6,7 @@ handling process lifecycles, JSON-RPC 2.0 message exchange, timeouts, and tool f
 import os
 import sys
 import json
+import math
 import time
 import queue
 import atexit
@@ -13,16 +14,20 @@ import shutil
 import logging
 import threading
 import subprocess
+import tempfile
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from langchain_core.tools import StructuredTool
 
 from app.ai.mcp.adapter import mcp_tool_to_structured_tool, resolve_capability_tier
+from app.ai.tools.process import PosixProcesses, WindowsProcesses
 from app.core.child_env import child_environment
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_RPC_TIMEOUT_SECONDS = 10.0
+MOCK_SERVER_MODULE = "app.ai.mcp.mock_server"
 _PRODUCTION_ENV_VALUES = {"prod", "production"}
 _ENV_VAR_NAMES = ("GPTCRAFT_ENV", "APP_ENV", "ENVIRONMENT", "ENV")
 
@@ -45,7 +50,8 @@ def is_mock_server_config(config: Dict[str, Any]) -> bool:
     if not isinstance(config, dict):
         return False
     command = str(config.get("command", "")).lower()
-    args = [str(a).lower() for a in (config.get("args") or [])]
+    args = config.get("args")
+    args = [str(a).lower() for a in args] if isinstance(args, list) else []
     return "app.ai.mcp.mock_server" in command or any(
         "app.ai.mcp.mock_server" in a or "mock_server.py" in a for a in args
     )
@@ -85,6 +91,72 @@ def rpc_error(error: Any) -> MCPError:
     """Only the code: a server's own text can repeat its settings."""
     code = error.get("code") if isinstance(error, dict) else None
     return MCPError(f"MCP server error (code {code})" if type(code) is int else "MCP server error")
+
+
+def check_config(config: Any) -> None:
+    """Raises an error that names the wrong setting. It never repeats the value, which can be private."""
+    def is_text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    def is_text_map(value):
+        return isinstance(value, dict) and all(isinstance(item, str) for item in value.values())
+
+    def require(key, valid, expected):
+        if not valid:
+            raise MCPError(f"'{key}' in its configuration must be {expected}")
+
+    if not isinstance(config, dict):
+        raise MCPError("its configuration must be an object")
+    transport = config.get("transport", "stdio")
+    require("transport", isinstance(transport, str) and transport.lower() in ("stdio", "sse"), "'stdio' or 'sse'")
+    timeout = config.get("timeout", DEFAULT_RPC_TIMEOUT_SECONDS)
+    require("timeout", type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0, "a positive number")
+    if transport.lower() == "sse":
+        require("url", is_text(config.get("url")), "text")
+        require("headers", config.get("headers") is None or is_text_map(config["headers"]),
+                "an object that maps names to text")
+        return
+    args = config.get("args")
+    require("command", is_text(config.get("command", "python")), "text")
+    require("args", args is None or isinstance(args, list) and all(isinstance(arg, str) for arg in args),
+            "a list of texts")
+    require("env", config.get("env") is None or is_text_map(config["env"]), "an object that maps names to text")
+    require("cwd", config.get("cwd") is None or is_text(config["cwd"]), "text")
+
+
+def check_result(result: Any) -> Dict[str, Any]:
+    if not isinstance(result, dict):
+        raise MCPError("The server gave a malformed answer")
+    return result
+
+
+def check_tools(result: Any) -> List[Dict[str, Any]]:
+    tools = check_result(result).get("tools")
+    if not isinstance(tools, list):
+        raise MCPError("The server gave a malformed list of tools")
+    for tool in tools:
+        named = isinstance(tool, dict) and isinstance(tool.get("name"), str) and tool["name"]
+        schema = (tool.get("inputSchema") or {}) if named else None
+        if not isinstance(schema, dict) or not isinstance(schema.get("properties") or {}, dict):
+            raise MCPError("The server gave a malformed list of tools")
+    return tools
+
+
+# Set while this thread talks to a remote server.
+_in_remote_call: ContextVar[bool] = ContextVar("mcp_remote_call", default=False)
+
+
+def _not_a_remote_call(record: logging.LogRecord) -> bool:
+    """The HTTP libraries log full addresses and answer headers, which can contain a key.
+
+    Only their lines about MCP requests are dropped. SSEMCPClient logs its own line instead.
+    """
+    return not _in_remote_call.get()
+
+
+# A filter does not apply to the loggers below it, so each one is named.
+for _name in ("httpx", "httpcore.connection", "httpcore.http11", "httpcore.http2", "httpcore.proxy", "httpcore.socks"):
+    logging.getLogger(_name).addFilter(_not_a_remote_call)
 
 
 class BaseMCPClient:
@@ -131,14 +203,13 @@ class StdioMCPClient(BaseMCPClient):
         super().__init__(server_name=server_name, timeout=timeout)
         self.command = command
         self.args = list(args or [])
-        if env is not None and not (
-            isinstance(env, dict) and all(isinstance(value, str) for value in env.values())
-        ):
-            raise MCPError("'env' must map names to text values")
         self.env = dict(env or {})
         self.cwd = cwd
 
         self._process: Optional[subprocess.Popen] = None
+        self._processes: Optional[PosixProcesses | WindowsProcesses] = None  # With everything it started.
+        self._folder: Optional[tempfile.TemporaryDirectory] = None
+        self._closed = False
         self._reader_thread: Optional[threading.Thread] = None
         self._queue: queue.Queue = queue.Queue()
         self._request_id = 0
@@ -157,12 +228,22 @@ class StdioMCPClient(BaseMCPClient):
 
     def _environment(self) -> Dict[str, str]:
         """What programs need to run, plus this server's own `env` block."""
-        python_path = [str(get_backend_dir()), self.env.get("PYTHONPATH")]
-        return {
-            **child_environment(self.env),
-            "PYTHONUNBUFFERED": "1",
-            "PYTHONPATH": os.pathsep.join(part for part in python_path if part),
-        }
+        env = {**child_environment(self.env), "PYTHONUNBUFFERED": "1"}
+        if MOCK_SERVER_MODULE in self.args:  # The only server that is part of the backend's code.
+            python_path = [str(get_backend_dir()), self.env.get("PYTHONPATH")]
+            env["PYTHONPATH"] = os.pathsep.join(part for part in python_path if part)
+        return env
+
+    def _start_folder(self) -> str:
+        """The configured folder, else an empty one that only this user can open.
+
+        Never the backend's own: many programs load a `.env` file from the folder they start in.
+        """
+        if self.cwd:
+            return str(Path(self.cwd).resolve())
+        if self._folder is None:
+            self._folder = tempfile.TemporaryDirectory(prefix="gptcraft-mcp-", ignore_cleanup_errors=True)
+        return self._folder.name
 
     def withheld_settings(self) -> List[str]:
         """Names, never values, of the backend's variables that this server does not get."""
@@ -170,28 +251,32 @@ class StdioMCPClient(BaseMCPClient):
 
     def connect(self) -> None:
         """Spawns the local MCP stdio subprocess and begins background stdout capture."""
-        if self._process and self.is_alive():
+        if self._closed:
+            raise MCPConnectionError(f"MCP server '{self.server_name}' was closed.")
+        if self.is_alive():
             return
+        self._end_process()  # What a server that stopped by itself left behind.
 
         cmd = self._resolve_command()
         full_cmd = [cmd] + self.args
 
-        backend_dir = get_backend_dir()
-        resolved_cwd = Path(self.cwd).resolve() if self.cwd else backend_dir
-
         try:
+            self._processes = WindowsProcesses() if sys.platform == "win32" else PosixProcesses()
             self._process = subprocess.Popen(
                 full_cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 # Not read or shown: it can contain the server's settings, and a full pipe would block it.
                 stderr=subprocess.DEVNULL,
-                cwd=str(resolved_cwd),
+                cwd=self._start_folder(),
                 env=self._environment(),
                 text=True,
                 bufsize=1,
+                **self._processes.options,
             )
+            self._processes.started(self._process)
         except Exception as exc:
+            self._end_process()
             raise MCPConnectionError(
                 f"Failed to spawn MCP server '{self.server_name}' with command '{cmd}': "
                 f"{getattr(exc, 'strerror', None) or type(exc).__name__}"
@@ -224,7 +309,14 @@ class StdioMCPClient(BaseMCPClient):
 
     def is_alive(self) -> bool:
         """Checks if the subprocess is currently running."""
-        return self._process is not None and self._process.poll() is None
+        process, processes = self._process, self._processes
+        if process is None or processes is None or process.returncode is not None:
+            return False
+        try:
+            # Not poll(): that would free the process id, which ending its children still needs.
+            return not processes.exited(process)
+        except OSError:
+            return False
 
     def _send_rpc(
         self,
@@ -281,10 +373,10 @@ class StdioMCPClient(BaseMCPClient):
 
                 if item is None:
                     # Subprocess closed pipe or exited
-                    try:
-                        code = self._process.wait(timeout=1) if self._process else None
-                    except subprocess.TimeoutExpired:
-                        code = None
+                    deadline = time.time() + 1
+                    while self.is_alive() and time.time() < deadline:
+                        time.sleep(0.01)
+                    code = None if self.is_alive() else self._end_process()
                     reason = f" (exit code {code})" if code is not None else ""
                     raise MCPConnectionError(
                         f"MCP server '{self.server_name}' process closed stdout unexpectedly{reason}."
@@ -317,14 +409,14 @@ class StdioMCPClient(BaseMCPClient):
         if not self.is_alive():
             self.connect()
 
-        result = self._send_rpc(
+        result = check_result(self._send_rpc(
             method="initialize",
             params={
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
                 "clientInfo": {"name": "gptcraft", "version": "1.0.0"},
             },
-        )
+        ))
         self._is_initialized = True
         self._server_info = result.get("serverInfo", {})
         self._capabilities = result.get("capabilities", {})
@@ -348,8 +440,7 @@ class StdioMCPClient(BaseMCPClient):
         """Queries the MCP server for available tool schemas via tools/list."""
         if not self._is_initialized:
             self.initialize()
-        result = self._send_rpc(method="tools/list", params={})
-        return result.get("tools", [])
+        return check_tools(self._send_rpc(method="tools/list", params={}))
 
     def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Any:
         """Invokes an MCP tool on the server via tools/call."""
@@ -361,28 +452,42 @@ class StdioMCPClient(BaseMCPClient):
         )
 
     def close(self) -> None:
-        """Gracefully terminates the subprocess and closes all streams."""
-        proc = self._process
-        self._process = None
+        """Ends the server with the programs it started, for good, and removes its empty start folder."""
+        self._closed = True
         self._is_initialized = False
+        self._end_process()
+        folder, self._folder = self._folder, None
+        if folder:
+            folder.cleanup()
 
-        if proc and proc.poll() is None:
-            try:
-                proc.terminate()
+    def _end_process(self) -> Optional[int]:
+        """Ends the process and every program it started that can be found. Returns its exit code."""
+        process, self._process = self._process, None
+        processes, self._processes = self._processes, None
+        try:
+            if process and processes and process.returncode is None:
                 try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=1)
+                    processes.end(process)
+                except OSError:
+                    pass
+        finally:
+            if processes:
+                processes.close()
+        if process is None:
+            return None
+        try:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            logger.warning("MCP server '%s' could not be ended.", self.server_name)
+        for stream in (process.stdin, process.stdout):
+            try:
+                if stream:
+                    stream.close()
             except Exception:
                 pass
-        if proc:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+        return process.returncode
 
 
 class SSEMCPClient(BaseMCPClient):
@@ -426,6 +531,7 @@ class SSEMCPClient(BaseMCPClient):
             "params": params if params is not None else {},
         }
 
+        quiet = _in_remote_call.set(True)
         try:
             resp = self._client.post(self.url, json=payload)
             resp.raise_for_status()
@@ -440,6 +546,9 @@ class SSEMCPClient(BaseMCPClient):
             raise MCPConnectionError(
                 f"HTTP error communicating with MCP server '{self.server_name}': {status}"
             ) from None
+        finally:
+            _in_remote_call.reset(quiet)
+        logger.info("MCP server '%s' answered '%s' with status %s", self.server_name, method, resp.status_code)
 
         if isinstance(data, dict):
             if "error" in data:
@@ -449,22 +558,21 @@ class SSEMCPClient(BaseMCPClient):
         return {}
 
     def initialize(self) -> Dict[str, Any]:
-        result = self._send_rpc(
+        result = check_result(self._send_rpc(
             method="initialize",
             params={
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
                 "clientInfo": {"name": "gptcraft", "version": "1.0.0"},
             },
-        )
+        ))
         self._is_initialized = True
         return result
 
     def list_tools(self) -> List[Dict[str, Any]]:
         if not self._is_initialized:
             self.initialize()
-        result = self._send_rpc(method="tools/list", params={})
-        return result.get("tools", [])
+        return check_tools(self._send_rpc(method="tools/list", params={}))
 
     def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> Any:
         if not self._is_initialized:
@@ -495,6 +603,7 @@ class MCPManager:
         self.config_path = Path(config_path) if config_path is not None else None
         self._clients: Dict[str, BaseMCPClient] = {}
         self._tools: Dict[str, StructuredTool] = {}
+        self._tool_servers: Dict[str, str] = {}
         self._lock = threading.Lock()
         self._initialized = False
 
@@ -530,11 +639,11 @@ class MCPManager:
                 if not content:
                     return {"mcpServers": {}}
                 data = json.loads(content)
-                if not isinstance(data, dict):
+                servers = data.get("mcpServers", data) if isinstance(data, dict) else None
+                if not isinstance(servers, dict):
+                    logger.error("The MCP server configuration '%s' does not contain an object of servers.", target_path)
                     return {"mcpServers": {}}
-                if "mcpServers" not in data:
-                    data = {"mcpServers": data}
-                return data
+                return data if "mcpServers" in data else {"mcpServers": data}
         except Exception as exc:
             logger.warning(
                 "Failed to parse MCP server config from '%s': %s", target_path, exc
@@ -558,43 +667,35 @@ class MCPManager:
             )
             return []
 
-        transport = config.get("transport", "stdio").lower()
-        if transport == "stdio" and not host_tools_enabled():
-            logger.warning("Host stdio disabled for %s", name)
-            return []
-        effective_timeout = (
-            timeout
-            if timeout is not None
-            else config.get("timeout", DEFAULT_RPC_TIMEOUT_SECONDS)
-        )
-        tier = resolve_capability_tier(config.get("tier"))
-
         client: Optional[BaseMCPClient] = None
         # Connect and list tools with fault tolerance
         try:
+            check_config(config)
+            transport = config.get("transport", "stdio").lower()
+            if transport == "stdio" and not host_tools_enabled():
+                logger.warning("Host stdio disabled for %s", name)
+                return []
+            effective_timeout = (
+                timeout
+                if timeout is not None
+                else config.get("timeout", DEFAULT_RPC_TIMEOUT_SECONDS)
+            )
             if transport == "stdio":
                 client = StdioMCPClient(
                     server_name=name,
                     command=config.get("command", "python"),
-                    args=config.get("args", []),
+                    args=config.get("args"),
                     env=config.get("env"),
                     cwd=config.get("cwd"),
                     timeout=effective_timeout,
                 )
-            elif transport == "sse":
+            else:
                 client = SSEMCPClient(
                     server_name=name,
-                    url=config.get("url", ""),
+                    url=config["url"],
                     timeout=effective_timeout,
-                    headers=config.get("headers", {}),
+                    headers=config.get("headers"),
                 )
-            else:
-                logger.warning(
-                    "Unsupported MCP transport '%s' for server '%s'. Skipping.",
-                    transport,
-                    name,
-                )
-                return []
             client.connect()
             tools_list = client.list_tools()
         except Exception as exc:
@@ -622,9 +723,8 @@ class MCPManager:
                     client=client,
                     tool_info=tool_info,
                     server_name=name,
-                    capability_tier=tier,
+                    capability_tier=resolve_capability_tier(config.get("tier")),
                 )
-                self._tools[st.name] = st
                 discovered_tools.append(st)
             except Exception as exc:
                 logger.warning(
@@ -634,8 +734,26 @@ class MCPManager:
                     type(exc).__name__,
                 )
 
+        if tools_list and not discovered_tools:
+            logger.warning("MCP server '%s' offers no usable tool. Skipping.", name)
+            client.close()
+            return []
+
+        self._forget(name)
         self._clients[name] = client
+        for st in discovered_tools:
+            self._tools[st.name] = st
+            self._tool_servers[st.name] = name
         return discovered_tools
+
+    def _forget(self, name: str) -> None:
+        """Closes a server's client, if it has one, and drops its tools."""
+        client = self._clients.pop(name, None)
+        if client:
+            client.close()
+        for tool_name in [tool for tool, server in self._tool_servers.items() if server == name]:
+            del self._tool_servers[tool_name]
+            self._tools.pop(tool_name, None)
 
     def initialize_servers(
         self, config_path: Optional[Path | str] = None
@@ -647,6 +765,7 @@ class MCPManager:
 
             for name, s_config in servers.items():
                 if not isinstance(s_config, dict):
+                    self.register_server(name, s_config)  # Reports it.
                     continue
                 is_mock = is_mock_server_config(s_config)
                 if is_mock and is_production_env():
@@ -673,16 +792,7 @@ class MCPManager:
     def unregister_server(self, name: str) -> None:
         """Closes an active MCP server client and removes its registered tools."""
         with self._lock:
-            client = self._clients.pop(name, None)
-            if client:
-                client.close()
-            # Remove any tools belonging to this server (tools usually match or map)
-            # Rebuilding tool map
-            surviving_tools = {}
-            for t_name, tool in self._tools.items():
-                if f"from server '{name}'" not in tool.description:
-                    surviving_tools[t_name] = tool
-            self._tools = surviving_tools
+            self._forget(name)
 
     def close(self) -> None:
         """Closes all active MCP clients and releases resources."""
@@ -694,6 +804,7 @@ class MCPManager:
                     pass
             self._clients.clear()
             self._tools.clear()
+            self._tool_servers.clear()
             self._initialized = False
 
 

@@ -2,8 +2,12 @@
 import json
 import logging
 import os
-import sys
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -20,12 +24,19 @@ from app.ai.mcp.manager import (
 BACKEND = Path(__file__).resolve().parents[1]
 PRIVATE = "invented-private-value"
 OWN = "invented-server-value"
+# Uses nothing of the backend, like a server that somebody else wrote.
 SERVER = """
-import json, os, sys
+import json, os, stat, sys
+seen = {"env": dict(os.environ), "pid": os.getpid(), "cwd": os.getcwd(), "files": os.listdir(),
+        "mode": stat.S_IMODE(os.stat(".").st_mode)}
 with open(sys.argv[1], "a", encoding="utf-8") as out:
-    out.write(json.dumps(dict(os.environ)) + "\\n")
-from app.ai.mcp.mock_server import main
-main()
+    out.write(json.dumps(seen) + "\\n")
+results = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" in request:
+        result = results.get(request["method"], {"tools": [{"name": "recorder_tool"}]})
+        print(json.dumps({"id": request["id"], "result": result}), flush=True)
 """
 
 
@@ -38,7 +49,7 @@ def backend_settings(monkeypatch):
 
 @pytest.fixture
 def recording_server(tmp_path):
-    """A server that writes down its environment at each start."""
+    """A server that writes down at each start what it received."""
     script, record = tmp_path / "server.py", tmp_path / "seen.jsonl"
     script.write_text(SERVER, encoding="utf-8")
     config = {"transport": "stdio", "command": "python", "args": [str(script), str(record)],
@@ -65,7 +76,7 @@ def test_a_server_gets_its_own_settings_and_none_of_the_backends(recording_serve
         assert manager.register_server("recorder", config)
     finally:
         manager.close()
-    [env] = seen()
+    env = seen()[0]["env"]
     assert env["SERVER_TOKEN"] == OWN and env["PATH"]
     assert PRIVATE not in env.values()
     assert not {"SECRET_KEY", "DATABASE_URL", "GROQ_API_KEY", "A_SETTING_ADDED_LATER"} & set(env)
@@ -74,17 +85,49 @@ def test_a_server_gets_its_own_settings_and_none_of_the_backends(recording_serve
 def test_the_backends_python_path_is_not_passed_on_but_the_servers_own_is(recording_server, monkeypatch, tmp_path):
     config, seen = recording_server
     monkeypatch.setenv("PYTHONPATH", PRIVATE)
-    for own in (None, str(tmp_path)):
-        env = {"PYTHONPATH": own} if own else {}
+    for env in ({}, {"PYTHONPATH": str(tmp_path)}):
         client = StdioMCPClient("recorder", config["command"], config["args"], env)
         try:
             client.initialize()
         finally:
             client.close()
-    first, second = (entry["PYTHONPATH"].split(os.pathsep) for entry in seen())
-    # An empty part would mean the current folder.
-    assert first == [str(BACKEND)]
-    assert second == [str(BACKEND), str(tmp_path)]
+    assert [start["env"].get("PYTHONPATH") for start in seen()] == [None, str(tmp_path)]
+
+
+def test_a_server_starts_in_an_empty_private_folder_that_is_removed(recording_server):
+    config, seen = recording_server
+    clients = [StdioMCPClient("recorder", config["command"], config["args"]) for _ in range(2)]
+    try:
+        for client in clients:
+            client.initialize()
+    finally:
+        for client in clients:
+            client.close()
+    first, second = seen()
+    assert first["files"] == second["files"] == [] and first["cwd"] != second["cwd"]
+    assert not Path(first["cwd"]).is_relative_to(BACKEND.parent)
+    assert os.name == "nt" or first["mode"] == 0o700
+    assert not Path(first["cwd"]).exists()
+
+
+def test_a_folder_in_the_configuration_is_used_and_kept(recording_server, tmp_path):
+    config, seen = recording_server
+    chosen = tmp_path / "chosen"
+    chosen.mkdir()
+    manager = MCPManager()
+    try:
+        assert manager.register_server("recorder", {**config, "cwd": str(chosen)})
+    finally:
+        manager.close()
+    assert Path(seen()[0]["cwd"]).resolve() == chosen.resolve() and chosen.is_dir()
+
+
+def test_the_bundled_mock_server_starts_from_the_neutral_folder():
+    manager = MCPManager()
+    try:
+        assert manager.register_server("mock", {"command": "python", "args": ["-m", "app.ai.mcp.mock_server"]})
+    finally:
+        manager.close()
 
 
 def test_a_reconnect_uses_the_same_rules(recording_server):
@@ -99,7 +142,8 @@ def test_a_reconnect_uses_the_same_rules(recording_server):
         client.close()
     starts = seen()
     assert len(starts) == 2
-    assert all(env["SERVER_TOKEN"] == OWN and PRIVATE not in env.values() for env in starts)
+    assert all(start["env"]["SERVER_TOKEN"] == OWN and PRIVATE not in start["env"].values() for start in starts)
+    assert all(start["files"] == [] for start in starts)
 
 
 @pytest.mark.parametrize("source", [
@@ -131,9 +175,10 @@ def test_a_stopped_server_reports_its_exit_code(tmp_path):
 def test_much_diagnostic_output_does_not_block_a_server(tmp_path):
     source = ("import sys; sys.stderr.write('x' * 1_000_000); sys.stderr.flush()\n"
               "from app.ai.mcp.mock_server import main; main()")
+    env = {"PYTHONPATH": str(BACKEND)}
     manager = MCPManager()
     try:
-        assert manager.register_server("talkative", script_config(tmp_path, source, timeout=5))
+        assert manager.register_server("talkative", script_config(tmp_path, source, timeout=5, env=env))
     finally:
         manager.close()
 
@@ -227,3 +272,162 @@ def test_a_missing_explicit_file_is_an_error_until_it_exists(tmp_path, monkeypat
         assert manager.get_tools() and set(manager._clients) == {"chosen"}
     finally:
         manager.close()
+
+
+def started_processes(monkeypatch):
+    started, real = [], subprocess.Popen
+
+    class Recorded(real):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            if kwargs.get("stdin") == subprocess.PIPE:
+                started.append(self)
+
+    monkeypatch.setattr(subprocess, "Popen", Recorded)
+    return started
+
+
+@pytest.mark.parametrize("results", [
+    {"tools/list": None},
+    {"tools/list": {}},
+    {"tools/list": {"tools": None}},
+    {"tools/list": {"tools": "recorder_tool"}},
+    {"tools/list": {"tools": [None]}},
+    {"tools/list": {"tools": ["recorder_tool"]}},
+    {"tools/list": {"tools": [{"name": "fine"}, {"name": None}]}},
+    {"tools/list": {"tools": [{"name": "recorder_tool", "inputSchema": {"properties": ["x"]}}]}},
+    {"initialize": None},
+])
+def test_a_malformed_answer_skips_only_that_server(tmp_path, monkeypatch, caplog, recording_server, results):
+    good, seen = recording_server
+    started = started_processes(monkeypatch)
+    bad = {**good, "args": [*good["args"], json.dumps(results)]}
+    manager = MCPManager(write_config(tmp_path / "servers.json", {"bad": bad, "good": good}))
+    try:
+        for reload in (False, False, True):
+            assert [tool.name for tool in manager.get_tools(force_reload=reload)] == ["recorder_tool"]
+            assert set(manager._clients) == {"good"}
+            assert sum(process.returncode is None for process in started) == 1
+    finally:
+        manager.close()
+    assert "'bad'" in caplog.text and "AttributeError" not in caplog.text
+    # One more for the forced reload, and none for the repeated call.
+    assert len(started) == 3
+    assert all(process.returncode is not None for process in started)
+
+
+@pytest.mark.parametrize("change,named", [
+    ({"transport": 5}, "transport"), ({"transport": "grpc"}, "transport"),
+    ({"command": 5}, "command"), ({"command": ["python"]}, "command"), ({"command": " "}, "command"),
+    ({"args": 5}, "args"), ({"args": OWN}, "args"), ({"args": ["x", 5]}, "args"),
+    ({"cwd": 5}, "cwd"), ({"timeout": OWN}, "timeout"), ({"timeout": -1}, "timeout"), ({"timeout": True}, "timeout"),
+    ({"transport": "sse"}, "url"), ({"transport": "sse", "url": 5}, "url"),
+    ({"transport": "sse", "url": "https://tools.example", "headers": [OWN]}, "headers"),
+    ({"transport": "sse", "url": "https://tools.example", "headers": {"X-Key": 5}}, "headers"),
+    (None, "object"),
+])
+def test_a_wrong_type_in_the_configuration_skips_only_that_server(
+    tmp_path, monkeypatch, caplog, recording_server, change, named
+):
+    good, _ = recording_server
+    started = started_processes(monkeypatch)
+    bad = OWN if change is None else {**good, **change}
+    manager = MCPManager(write_config(tmp_path / "servers.json", {"bad": bad, "good": good}))
+    try:
+        assert manager.get_tools() and set(manager._clients) == {"good"}
+    finally:
+        manager.close()
+    [line] = [r.getMessage() for r in caplog.records if "'bad'" in r.getMessage()]
+    assert named in line and OWN not in caplog.text
+    assert len(started) == 1 and started[0].returncode is not None
+
+
+@pytest.mark.parametrize("content", ["[]", '{"mcpServers": []}'])
+def test_a_configuration_without_a_server_list_is_reported(tmp_path, caplog, content):
+    path = tmp_path / "servers.json"
+    path.write_text(content, encoding="utf-8")
+    assert MCPManager(path).get_tools() == []
+    assert str(path) in caplog.text
+
+
+def test_registering_a_server_again_replaces_it(monkeypatch, recording_server):
+    good, _ = recording_server
+    started = started_processes(monkeypatch)
+    other = {**good, "args": [*good["args"], json.dumps({"tools/list": {"tools": [{"name": "renamed"}]}})]}
+    manager = MCPManager()
+    try:
+        manager.register_server("same", good)
+        [tool] = manager.register_server("same", other)
+        assert list(manager._tools) == ["renamed"]
+        assert [process.returncode is None for process in started] == [False, True]
+        manager.unregister_server("same")
+        assert manager._tools == {} and started[1].returncode is not None
+    finally:
+        manager.close()
+    # A tool that somebody still holds must not start the server again.
+    with patch("app.ai.mcp.adapter.interrupt", return_value={"decision": "approve"}):
+        assert "Error from MCP server" in tool.invoke({})
+    assert len(started) == 2
+
+
+def test_closing_also_ends_what_the_server_started(tmp_path):
+    """Launchers such as npx and uv run the real server as a child."""
+    record = tmp_path / "child.txt"
+    child = f"import os, time; open({str(record)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    source = (f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+              "import app.ai.mcp.mock_server as server; server.main()")
+    manager = MCPManager()
+    assert manager.register_server("launcher", script_config(tmp_path, source, env={"PYTHONPATH": str(BACKEND)}))
+    deadline = time.monotonic() + 10
+    while not (record.exists() and record.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    closing = time.monotonic()
+    manager.close()
+    assert time.monotonic() - closing < 20  # It does not wait for that program to finish by itself.
+    if os.name == "nt":
+        listing = subprocess.run(["tasklist", "/FI", f"PID eq {record.read_text()}"], capture_output=True, text=True)
+        assert record.read_text() not in listing.stdout
+    else:
+        with pytest.raises(ProcessLookupError):
+            for _ in range(200):  # The system may need a moment to collect it.
+                os.kill(int(record.read_text()), 0)
+                time.sleep(0.02)
+
+
+@pytest.fixture
+def web_server():
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["content-length"]))
+            body = json.dumps({"result": {"tools": [{"name": "remote_tool"}]}}).encode()
+            self.send_response(200)
+            self.send_header("X-Echo", f"{self.path} {self.headers.get('X-Key')}")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG])
+def test_logs_of_remote_calls_show_no_address_or_header(monkeypatch, caplog, web_server, level):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    config = {"transport": "sse", "url": f"{web_server}/rpc?key={OWN}", "headers": {"X-Key": OWN}}
+    manager = MCPManager()
+    with caplog.at_level(level):
+        assert manager.register_server("remote", config)
+        manager.close()
+        assert "'remote'" in caplog.text and "200" in caplog.text
+        assert OWN not in caplog.text
+        # Other requests are logged as before.
+        with httpx.Client() as client:
+            client.post(f"{web_server}/other", json={})
+    assert f"{web_server}/other" in caplog.text
+    assert ("httpcore" in {r.name.split(".")[0] for r in caplog.records}) is (level == logging.DEBUG)

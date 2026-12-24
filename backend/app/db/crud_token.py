@@ -56,7 +56,20 @@ class TokenUsageCRUD:
         return result
 
     @staticmethod
-    def reserve(db, user_id, tier, tokens, request_id=None):
+    def _take(db, user_id, day, wanted, at_least):
+        """Lock the day's row and return how many of the wanted tokens it has, or None if too few.
+
+        The caller subtracts them in the same transaction, so that parallel requests can
+        never be given the same tokens.
+        """
+        remaining = db.scalar(select(DailyQuota.tokens_remaining).where(
+            DailyQuota.user_id == user_id, DailyQuota.date == day).with_for_update())
+        given = min(wanted, remaining or 0)
+        return given if given >= at_least else None
+
+    @staticmethod
+    def reserve(db, user_id, tier, tokens, request_id=None, at_least=None):
+        """Admit a request and set its tokens aside, or fewer of them but not under `at_least`."""
         now = utc_now()
         epoch, day = int(now.timestamp()), now.date()
         window = epoch // 60
@@ -77,6 +90,11 @@ class TokenUsageCRUD:
         except IntegrityError:
             db.rollback()
             raise HTTPException(409, "This request was already submitted. Reload the conversation before retrying.")
+        given = TokenUsageCRUD._take(db, user_id, day, tokens, tokens if at_least is None else at_least)
+        if given is not None and given != tokens:
+            tokens = given
+            db.execute(update(QuotaReservation).where(QuotaReservation.id == reservation_id)
+                       .values(reserved_tokens=tokens))
         fresh_window = DailyQuota.burst_window != window
         changed = db.execute(update(DailyQuota).where(
             DailyQuota.user_id == user_id, DailyQuota.date == day,
@@ -99,6 +117,34 @@ class TokenUsageCRUD:
             raise HTTPException(402, "Insufficient token quota for this conversation and response.")
         db.commit()
         return reservation_id
+
+    @staticmethod
+    def extend(db, reservation_id, tokens, at_least):
+        """Raise an open reservation to `tokens`, or to what the day still has but not under `at_least`.
+
+        Returns the size of the reservation, which never shrinks. Raises 402 if too little is left.
+        """
+        # Written without a change to lock the row, in the same order as finish().
+        claimed = db.execute(update(QuotaReservation).where(
+            QuotaReservation.id == reservation_id, QuotaReservation.status == "pending"
+        ).values(status="pending").returning(
+            QuotaReservation.user_id, QuotaReservation.date, QuotaReservation.reserved_tokens
+        )).first()
+        if claimed is None:
+            db.rollback()
+            raise RuntimeError("Reservation already settled or expired")
+        user_id, day, reserved = claimed
+        more = max(0, tokens - reserved)
+        given = TokenUsageCRUD._take(db, user_id, day, more, max(0, at_least - reserved))
+        if given is None:
+            db.rollback()
+            raise HTTPException(402, "Insufficient token quota for this conversation and response.")
+        db.execute(update(DailyQuota).where(DailyQuota.user_id == user_id, DailyQuota.date == day)
+                   .values(tokens_remaining=DailyQuota.tokens_remaining - given))
+        db.execute(update(QuotaReservation).where(QuotaReservation.id == reservation_id)
+                   .values(reserved_tokens=reserved + given))
+        db.commit()
+        return reserved + given
 
     @staticmethod
     def finish(db, reservation_id, *, outcome, tokens_used=None, assistant=None):

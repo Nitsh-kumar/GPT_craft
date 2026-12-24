@@ -1,15 +1,18 @@
 """Async graph: native model chunks propagate through stream_mode='messages' with HITL tools."""
 import asyncio
+import json
 import uuid
 from typing import List, Optional
 import httpx
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode, tools_condition
-from langchain_core.messages import SystemMessage, ToolMessage
+from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from app.ai.graph.checkpointer import SQLAlchemyCheckpointSaver
-from app.ai.graph.history import provider_messages, without_repeats
+from app.ai.graph.history import Window, context_window, message_tokens, without_repeats
 from app.ai.graph.state import AgentState
+from app.ai.graph.tokens import text_tokens
 from app.ai.llm import get_llm, CRAFT_MODES
 from app.ai.mcp import mcp_manager
 from app.ai.mcp.manager import host_tools_enabled
@@ -31,8 +34,11 @@ def get_agent_tools():
     builtins = tools if host_tools_enabled() else []
     return builtins + [t for t in mcp_tools if t.name not in seen]
 
-# Maximum messages kept in the sliding context window (plus system prompt)
+# The most messages in one request to the model, besides the system prompt.
 MAX_CONTEXT_MESSAGES = 10
+# The most estimated tokens in them, besides the message that the model is answering.
+MAX_CONTEXT_TOKENS = 6000
+REQUEST_FRAME_TOKENS = 100  # What the provider adds to every request.
 
 
 def build_personalization_block(
@@ -64,11 +70,51 @@ def build_personalization_block(
     return "\n\n".join(parts)
 
 
+def left_out_note(window: Window) -> str:
+    """Tell the model what it cannot see, so that it neither repeats nor invents it."""
+    notes = []
+    if window.steps_left_out:
+        count = window.steps_left_out
+        notes.append(
+            f"You already took {count} earlier step{'s' if count > 1 else ''} for the current request that "
+            f"{'are' if count > 1 else 'is'} not shown, to save space. The steps you see are the newest ones. "
+            "Do not repeat an action only because you cannot see it. If you need an earlier result, read it "
+            "again or say that you no longer have it."
+        )
+    if window.messages_left_out:
+        notes.append("Earlier messages of this conversation are not shown, to save space.")
+    return "\n\n---\n## Left out\n" + "\n".join(notes) if notes else ""
+
+
+def model_request(
+    messages: List[BaseMessage],
+    mode: str,
+    user_instructions: Optional[str] = None,
+    relevant_memories: Optional[List[str]] = None,
+) -> List[BaseMessage]:
+    """Return exactly what one call sends to the model: the system prompt and the chosen messages."""
+    window = context_window(messages, MAX_CONTEXT_MESSAGES, MAX_CONTEXT_TOKENS)
+    prompt = CRAFT_MODES.get(mode, CRAFT_MODES["standard"])
+    prompt += build_personalization_block(user_instructions, relevant_memories) + left_out_note(window)
+    return [SystemMessage(content=prompt), *window.messages]
+
+
+def request_tokens(request: List[BaseMessage], mode: str) -> int:
+    """Estimate the input tokens of one call, including the tool definitions that go with it."""
+    definitions = [convert_to_openai_tool(tool) for tool in get_agent_tools()] if mode == "agent" else []
+    return (
+        REQUEST_FRAME_TOKENS
+        + sum(map(message_tokens, request))
+        + sum(text_tokens(json.dumps(definition, ensure_ascii=False)) for definition in definitions)
+    )
+
+
 async def chatbot_node(state: AgentState, config: RunnableConfig):
     """
     Async reasoning node:
     - Merges Craft Mode master prompts with active user personalization & memory context.
-    - Applies a sliding message window to optimize token budget.
+    - Sends the current request and the newest messages that fit (see context_window).
+    - Pays for each call from the user's quota before making it.
     - Binds workspace tools in 'agent' mode and honors cancellation events.
     """
     options = config.get("configurable", {})
@@ -76,17 +122,14 @@ async def chatbot_node(state: AgentState, config: RunnableConfig):
     model_id = options.get("model_id")
     mode = (options.get("mode") or "standard").lower()
 
-    base_system_prompt = CRAFT_MODES.get(mode, CRAFT_MODES["standard"])
-    personalization_block = build_personalization_block(
-        state.get("user_instructions"),
-        state.get("relevant_memories"),
-    )
-    full_system_prompt = base_system_prompt + personalization_block
-
     # Stored messages are only passed when continuing a turn; prepare() cleans new ones.
     saved = without_repeats(list(state.get("messages", [])), options.get("stored_messages") or [])
-    history = provider_messages(saved, MAX_CONTEXT_MESSAGES)
-    messages = [SystemMessage(content=full_system_prompt)] + history
+    messages = model_request(saved, mode, state.get("user_instructions"), state.get("relevant_memories"))
+
+    budget = options.get("budget")
+    output_limit = await budget.before_call(request_tokens(messages, mode)) if budget else None
+    if output_limit is not None:
+        messages[0].content += f"\n\nKeep this answer brief. There is room for about {output_limit // 2} words."
 
     timeout_seconds = get_settings().generation_timeout_seconds
     cancel_event = options.get("cancel_event")
@@ -102,10 +145,14 @@ async def chatbot_node(state: AgentState, config: RunnableConfig):
         )
         active_tools = get_agent_tools() if mode == "agent" else []
         llm_with_tools = llm.bind_tools(active_tools) if active_tools else llm
+        if output_limit is not None:
+            llm_with_tools = llm_with_tools.bind(max_tokens=output_limit)
 
         if cancel_event is None:
             response = await llm_with_tools.ainvoke(messages, config=config)
             watch.check(response)
+            if budget:
+                budget.after_call(response)
             return {"messages": [response]}
 
         generation = asyncio.create_task(llm_with_tools.ainvoke(messages, config=config))
@@ -127,6 +174,8 @@ async def chatbot_node(state: AgentState, config: RunnableConfig):
             cancelled.cancel()
             await asyncio.gather(generation, cancelled, return_exceptions=True)
 
+    if budget:
+        budget.after_call(response)
     return {"messages": [response]}
 
 

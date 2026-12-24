@@ -1,3 +1,4 @@
+import type { StreamStart } from '../services/stream.ts';
 import type { SseEventEnvelope } from '../types/index.ts';
 
 interface RawSsePayload {
@@ -34,9 +35,18 @@ interface RawSsePayload {
   error?: string;
 }
 
-function normalizeEnvelope(eventName: string | null, data: RawSsePayload): SseEventEnvelope | null {
+function normalizeEnvelope(eventName: string | null, data: RawSsePayload): SseEventEnvelope | StreamStart | null {
   const kind = eventName || data.type;
   switch (kind) {
+    case 'start': {
+      const id = Number(data.conversationId ?? data.conversation_id);
+      return id > 0 ? {
+        type: 'start',
+        conversation_id: id,
+        model_used: data.modelUsed ?? data.model_used ?? '',
+        mode_used: data.modeUsed ?? data.mode_used ?? '',
+      } : null;
+    }
     case 'thought':
       return typeof data.thought === 'string' ? { type: 'thought', thought: data.thought } : null;
     case 'token':
@@ -104,11 +114,11 @@ export function parseSseBuffer(
   existingBuffer: string,
   incomingChunk: string,
   flush = false
-): { events: SseEventEnvelope[]; remaining: string } {
+): { events: Array<SseEventEnvelope | StreamStart>; remaining: string } {
   const normalized = (existingBuffer + incomingChunk).replace(/\r\n/g, '\n');
   const blocks = normalized.split('\n\n');
   const remaining = flush ? '' : (blocks.pop() ?? '');
-  const events: SseEventEnvelope[] = [];
+  const events: Array<SseEventEnvelope | StreamStart> = [];
 
   for (const rawBlock of blocks) {
     const block = rawBlock.trim();

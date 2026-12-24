@@ -1,8 +1,11 @@
 """Prepare saved history for a provider. Providers refuse a tool call without its result."""
+import json
+from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
+from app.ai.graph.tokens import text_tokens
 from app.ai.tools.outcomes import UNKNOWN
 
 NOT_RUN = "Not run: the user moved on to another message without approving this action."
@@ -36,11 +39,8 @@ def _result_index(messages: list[BaseMessage], start: int, call_id: str, used: s
     return None
 
 
-def provider_messages(messages: list[BaseMessage], limit: int) -> list[BaseMessage]:
-    """Return the newest messages, keeping every tool call together with its results.
-
-    At most `limit` messages are returned, unless the newest group alone is larger.
-    """
+def _with_results(messages: list[BaseMessage]) -> list[list[BaseMessage]]:
+    """Group the messages so that every tool call is followed by its results."""
     groups: list[list[BaseMessage]] = []
     used: set[int] = set()
     for index, message in enumerate(messages):
@@ -61,13 +61,85 @@ def provider_messages(messages: list[BaseMessage], limit: int) -> list[BaseMessa
                 used.add(found)
                 group.append(messages[found])
         groups.append(group)
+    return groups
 
-    window: list[BaseMessage] = []
-    for group in reversed(groups):
-        if window and len(window) + len(group) > limit:
+
+MESSAGE_FRAME = 8  # Tokens that a provider adds around each message.
+SHORTENED = "\n...[shortened to fit; read it again in smaller parts if you need the rest]"
+
+
+def message_tokens(message: BaseMessage) -> int:
+    """Estimate what one message costs, including the tool calls in it."""
+    calls = getattr(message, "tool_calls", None)
+    called = json.dumps([[c["name"], c["args"]] for c in calls], ensure_ascii=False, default=str) if calls else ""
+    return MESSAGE_FRAME + text_tokens(str(message.content)) + text_tokens(called)
+
+
+def _shorten_results(group: list[BaseMessage], tokens: int) -> list[BaseMessage]:
+    """Give each result in a group an equal part of what the call itself leaves of `tokens`."""
+    call, *results = group
+    if not results or sum(map(message_tokens, group)) <= tokens:
+        return group
+    marker = text_tokens(SHORTENED)
+    share = max((tokens - message_tokens(call)) // len(results) - MESSAGE_FRAME, marker)
+    kept = [call]
+    for result in results:
+        text = str(result.content)
+        cost = text_tokens(text)
+        if cost > share:
+            while text and cost + marker > share:
+                text = text[:len(text) * max(share - marker, 0) // (cost + 1)]
+                cost = text_tokens(text)
+            result = result.model_copy(update={"content": text + SHORTENED})
+        kept.append(result)
+    return kept
+
+
+@dataclass(frozen=True)
+class Window:
+    """The part of a conversation that one request to the model holds."""
+    messages: list[BaseMessage]
+    messages_left_out: bool  # Something from before the current request is missing.
+    steps_left_out: int  # Steps of the current turn that are missing.
+
+
+def context_window(messages: list[BaseMessage], limit: int, tokens: int) -> Window:
+    """Choose what the model gets: the current request, then the newest messages that fit.
+
+    The newest user message started the current turn, so it is always there and whole. So
+    is the newest step after it, with long results shortened. Everything else is added from
+    new to old while at most `limit` messages and, apart from the request, an estimated
+    `tokens` are used. Only a newest step with many calls can hold more messages.
+    """
+    groups = _with_results(messages)
+    start = next((i for i in range(len(groups) - 1, -1, -1) if isinstance(groups[i][0], HumanMessage)), None)
+    kept: list[list[BaseMessage]] = []
+    count, cost = (0 if start is None else 1), 0
+    first = len(groups)  # The oldest group that is kept, besides the request.
+    for index in range(len(groups) - 1, -1, -1):
+        group = groups[index]
+        if index == start:
+            kept.append(group)
+            first = index
+            continue
+        newest_step = index == len(groups) - 1
+        if newest_step:
+            group = _shorten_results(group, tokens)
+        size = sum(map(message_tokens, group))
+        if not newest_step and (count + len(group) > limit or cost + size > tokens):
             break
-        window = group + window
-    return window
+        kept.append(group)
+        first = index
+        count, cost = count + len(group), cost + size
+    in_turn = 0 if start is None else start + 1
+    steps_left_out = max(0, first - in_turn)
+    if steps_left_out and start is not None:
+        kept.append(groups[start])
+    return Window(
+        messages=[message for group in reversed(kept) for message in group],
+        messages_left_out=first > 0 if start is None else min(first, start) > 0,
+        steps_left_out=steps_left_out if start is not None else 0,
+    )
 
 
 STORED_ID = "message-"  # The saved state names each user message after its row, so none is added twice.

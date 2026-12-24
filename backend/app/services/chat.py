@@ -11,15 +11,14 @@ from uuid import uuid4
 
 import anyio
 from fastapi import HTTPException
-from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, RemoveMessage, ToolMessage
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command, Interrupt
 from starlette.concurrency import run_in_threadpool
 
-from app.ai.graph.agent import MAX_CONTEXT_MESSAGES, agent
-from app.ai.graph.history import (
-    NOT_RUN, STORED_ID, provider_messages, stored_message, tool_note, unanswered_calls, without_repeats,
-)
+from app.ai.graph.agent import NORMAL_ENDINGS, ReplyCut, agent, ended_normally, model_request, request_tokens
+from app.ai.graph.history import NOT_RUN, STORED_ID, stored_message, tool_note, unanswered_calls, without_repeats
+from app.ai.graph.tokens import text_tokens
 from app.ai.llm import CRAFT_MODES, resolve_model
 from app.ai.provider_stream import ReplyBrokeOff
 from app.ai.tools import get_tool_tier, truncate_tool_output
@@ -33,6 +32,13 @@ from app.services.actions import ApprovedAction, action_status, explain_decided
 from app.services.memory import MemoryService
 
 logger = logging.getLogger(__name__)
+
+# With less than this left for the answer, a request is refused. The models also think within it.
+MIN_OUTPUT_TOKENS = 512
+# Why an answer is incomplete, shown below it.
+SHORT_OF_QUOTA = "too little of today's token quota was left"
+AT_MAXIMUM = "it reached its maximum length"
+ENDED_EARLY = "it ended early"
 
 
 @dataclass(frozen=True)
@@ -71,27 +77,69 @@ class PreparedApproval:
     begun: asyncio.Event = field(default_factory=asyncio.Event)
 
 
-def _message_bound_bytes(msg) -> int:
-    total = len(str(getattr(msg, "content", "")).encode("utf-8")) + 64
-    tool_calls = getattr(msg, "tool_calls", None)
-    if tool_calls:
-        total += len(json.dumps(tool_calls, default=str).encode("utf-8"))
-    return total
-
-
 def prompt_bound(messages, mode, user_instructions="", relevant_memories=None):
-    # Byte-level upper bound with generous per-message framing overhead. Reserve
-    # all history + system instructions + personalization + maximum output.
-    extra = len((user_instructions or "").encode("utf-8")) + sum(
-        len(str(m).encode("utf-8")) for m in (relevant_memories or [])
-    )
-    return (
-        len(CRAFT_MODES[mode].encode("utf-8"))
-        + extra
-        + 64
-        + sum(_message_bound_bytes(m) for m in messages)
-        + get_settings().max_output_tokens
-    )
+    """Estimate one model call for this conversation: what it sends and the longest answer."""
+    request = model_request(messages, mode, user_instructions, relevant_memories)
+    return request_tokens(request, mode) + get_settings().max_output_tokens
+
+
+def _least(bound: int) -> int:
+    """The same call with the shortest answer that is still useful."""
+    longest = get_settings().max_output_tokens
+    return bound - longest + min(longest, MIN_OUTPUT_TOKENS)
+
+
+class OutOfQuota(Exception):
+    """Too little of the daily quota is left for the next model call."""
+
+
+def _extend_reservation(reservation_id: str, tokens: int, at_least: int) -> int:
+    with SessionLocal() as db:
+        return TokenUsageCRUD.extend(db, reservation_id, tokens, at_least)
+
+
+class TurnBudget:
+    """Sets quota aside before every model call of a turn, counting what earlier calls really used.
+
+    A wrong estimate can therefore exceed the quota by the error of one call, however many
+    calls the turn makes.
+    """
+
+    def __init__(self, reservation_id: str):
+        self.reservation_id = reservation_id
+        self.calls = 0
+        self.spent = 0  # Finished calls, as reported or else as estimated.
+        self.open_call = 0  # The estimate for the call that is running.
+        self.is_limited = False  # The running or newest call may not use the full answer length.
+
+    async def before_call(self, input_tokens: int) -> Optional[int]:
+        """Return the longest answer the quota allows, or None if that is the usual maximum."""
+        longest = get_settings().max_output_tokens
+        before_answer = self.spent + input_tokens
+        bound = before_answer + longest
+        try:
+            reserved = await run_in_threadpool(_extend_reservation, self.reservation_id, bound, _least(bound))
+        except HTTPException as exc:
+            raise OutOfQuota from exc
+        answer = min(longest, reserved - before_answer)
+        self.calls += 1
+        self.open_call = input_tokens + answer
+        self.is_limited = answer < longest
+        return answer if self.is_limited else None
+
+    def after_call(self, response: AIMessage) -> None:
+        used = _reported_tokens(response)
+        if used is None:
+            used = self.open_call if response.content or response.tool_calls else 0
+        self.spent += used
+        self.open_call = 0
+
+
+def _reported_tokens(message: AIMessage) -> Optional[int]:
+    reported = (message.usage_metadata or {}).get("total_tokens")
+    if reported is None:
+        reported = (message.response_metadata.get("token_usage") or {}).get("total_tokens")
+    return None if reported is None else int(reported)
 
 
 def _current_interrupt(state) -> Optional[Interrupt]:
@@ -265,13 +313,15 @@ class ChatService:
         # Answer the calls the conversation stopped on, before anything else is added.
         approval = ChatCRUD.get_newest_approval(db, conversation_id) if open_calls else None
         notes = [_note_for(call, approval) for call in open_calls]
-        window = provider_messages([*clean, *notes, *added, HumanMessage(content=message)], MAX_CONTEXT_MESSAGES)
+        bound = prompt_bound(
+            [*clean, *notes, *added, HumanMessage(content=message)], mode, user_instructions, relevant_memories)
         reservation = TokenUsageCRUD.reserve(
             db,
             user_id,
             user_tier,
-            prompt_bound(window, mode, user_instructions, relevant_memories),
+            bound,
             request_id or str(uuid4()),
+            at_least=_least(bound),
         )
         try:
             turn = ChatCRUD.start_turn(db, user_id, message, conversation_id, thread_id)
@@ -349,11 +399,12 @@ class ChatService:
                 db, user_id, last_user
             )
 
-        resume_extra = len((feedback or "").encode("utf-8")) + (
-            len(json.dumps(modified_params, default=str).encode("utf-8")) if modified_params else 0
+        # The result of the action is not known yet. TurnBudget adds it before the model gets it.
+        resume_extra = text_tokens(feedback or "") + (
+            text_tokens(json.dumps(modified_params, ensure_ascii=False, default=str)) if modified_params else 0
         )
         bound = prompt_bound(
-            provider_messages(messages, MAX_CONTEXT_MESSAGES),
+            messages,
             "agent",
             user_instructions or "",
             relevant_memories or [],
@@ -365,7 +416,7 @@ class ChatService:
             if not ChatCRUD.claim_approval(
                     db, action_id, decision, feedback, changed if decision == "modify" else None):
                 raise HTTPException(409, "This approval request was already used or is no longer current.")
-            reservation = TokenUsageCRUD.reserve(db, user_id, user_tier, bound, str(uuid4()))
+            reservation = TokenUsageCRUD.reserve(db, user_id, user_tier, bound, str(uuid4()), at_least=_least(bound))
         except Exception:
             db.rollback()
             raise
@@ -432,11 +483,16 @@ class ChatService:
         prepared,
         graph_input,
         config: dict,
+        budget: TurnBudget,
         is_agent_mode: bool,
         approval_fallback: Optional[dict] = None,
     ):
         text = ""
         usage_by_step: dict[object, int | None] = {}
+        steps_with_output: set[object] = set()
+        finish_reason = None
+        reply = None  # The model's newest message, put together from its parts.
+        reply_step = None
         total_usage = None
         settled = False
         emitted_tool_call_ids: set[str] = set()
@@ -462,6 +518,14 @@ class ChatService:
 
         try:
             if is_agent_mode and approval_fallback is None:
+                # First, so that the chat can be continued if this reply fails or is stopped.
+                yield {
+                    "_sse_event": "start",
+                    "conversationId": prepared.conversation_id,
+                    "requestId": prepared.reservation_id,
+                    "modelUsed": prepared.model,
+                    "modeUsed": mode,
+                }
                 yield {
                     "_sse_event": "thought",
                     "thought": f"Analyzing goal in Agent Studio mode ({prepared.model})...",
@@ -487,23 +551,30 @@ class ChatService:
                             # round trip starts a new step even if the model is unchanged.
                             meta = item[1] if isinstance(item, tuple) else {}
                             step = meta.get("langgraph_step", msg_obj.id)
-                            usage = msg_obj.usage_metadata or {}
-                            reported = usage.get("total_tokens")
-                            if reported is None:
-                                reported = (msg_obj.response_metadata.get("token_usage") or {}).get("total_tokens")
+                            reported = _reported_tokens(msg_obj)
                             usage_by_step.setdefault(step, None)
                             if reported is not None:
-                                usage_by_step[step] = int(reported)
+                                usage_by_step[step] = reported
+                            if msg_obj.content or msg_obj.tool_calls:
+                                steps_with_output.add(step)
+                            finish_reason = msg_obj.response_metadata.get("finish_reason", finish_reason)
+                            is_part = isinstance(msg_obj, AIMessageChunk)
+                            reply = reply + msg_obj if is_part and step == reply_step else msg_obj
+                            reply_step = step
                             total_usage = (
                                 None if None in usage_by_step.values()
                                 else sum(n for n in usage_by_step.values() if n is not None)
                             )
 
-                        tool_calls = getattr(msg_obj, "tool_calls", None)
-                        if is_agent_mode and tool_calls:
-                            if getattr(msg_obj, "content", None) and isinstance(msg_obj, AIMessage):
-                                yield {"_sse_event": "thought", "thought": str(msg_obj.content)}
-                            for tc in tool_calls:
+                        has_calls = is_agent_mode and bool(getattr(msg_obj, "tool_calls", None))
+                        if has_calls and msg_obj.content:
+                            yield {"_sse_event": "thought", "thought": str(msg_obj.content)}
+                        # Calls are shown once the reply is complete. Those of a cut reply never run.
+                        if is_agent_mode and isinstance(msg_obj, AIMessage) and (
+                            ended_normally(reply)
+                            or not is_part and "finish_reason" not in reply.response_metadata
+                        ):
+                            for tc in reply.tool_calls:
                                 tc_id = tc.get("id") or f"act_{step_count + 1}"
                                 tc_name = tc.get("name") or ""
                                 if tc_name and tc_id not in emitted_tool_call_ids:
@@ -516,6 +587,7 @@ class ChatService:
                                         "args": tc.get("args", {}),
                                         "tier": get_tool_tier(tc_name),
                                     }
+                        if has_calls:
                             continue
 
                         if isinstance(msg_obj, ToolMessage):
@@ -585,6 +657,20 @@ class ChatService:
                     text = f"Action '{approval_fallback['toolName']}' {approval_fallback['decision']}ed: {last_tool_output}"
                     yield {"_sse_event": "token", "token": text}
 
+            if finish_reason and finish_reason not in NORMAL_ENDINGS:
+                if finish_reason != "length":
+                    cut = ENDED_EARLY
+                elif budget.is_limited:
+                    cut = SHORT_OF_QUOTA
+                else:
+                    cut = AT_MAXIMUM
+                if not text.strip():
+                    raise OutOfQuota if cut is SHORT_OF_QUOTA else ReplyCut(
+                        f"There is no answer: {cut}. Please try again.")
+                note = f"\n\n*(This answer is incomplete: {cut}.)*"
+                text += note
+                yield {"_sse_event": "token", "token": note} if is_agent_mode else {"type": "chunk", "content": note}
+
             if not text:
                 raise RuntimeError("Provider returned no assistant text")
 
@@ -632,6 +718,10 @@ class ChatService:
             configured_error = isinstance(exc, HTTPException) and exc.status_code == 503
             if configured_error:
                 error_msg = "AI provider is not configured. Please try again later."
+            elif isinstance(exc, OutOfQuota):
+                error_msg = "Your daily token quota ran out before the answer was finished."
+            elif isinstance(exc, ReplyCut):
+                error_msg = str(exc)
             elif isinstance(exc, ReplyBrokeOff):
                 error_msg = "The reply broke off before it was complete. Please try again."
             elif isinstance(exc, TimeoutError):
@@ -642,7 +732,7 @@ class ChatService:
                 await action.wait()
                 if action.message is not None:
                     yield action_result(action.message, action.action_id, prepared.tool_name)
-            error_status = 503 if configured_error else 502
+            error_status = 503 if configured_error else 402 if isinstance(exc, OutOfQuota) else 502
             if is_agent_mode:
                 yield {
                     "_sse_event": "error",
@@ -665,15 +755,21 @@ class ChatService:
                 with anyio.CancelScope(shield=True):
                     if action:
                         await action.wait()
+                    if total_usage is None:
+                        # Finished calls are paid for. The running one only if it has said something.
+                        total_usage = budget.spent
+                        if len(steps_with_output) >= budget.calls:
+                            total_usage += budget.open_call
                     await run_in_threadpool(
                         ChatService._settle,
                         prepared,
                         "cancelled" if text else "failed",
-                        total_usage if total_usage is not None else (None if text else 0),
+                        total_usage,
                     )
 
     @staticmethod
     async def events(prepared: PreparedChat):
+        budget = TurnBudget(prepared.reservation_id)
         config = {
             "configurable": {
                 "user_id": prepared.user_id,
@@ -682,6 +778,7 @@ class ChatService:
                 "mode": prepared.mode,
                 "thread_id": prepared.thread_id,
                 "cancel_event": prepared.cancel,
+                "budget": budget,
             }
         }
         input_state = {
@@ -694,6 +791,7 @@ class ChatService:
                 prepared=prepared,
                 graph_input=input_state,
                 config=config,
+                budget=budget,
                 is_agent_mode=(prepared.mode == "agent"),
             )
         ) as stream:
@@ -702,6 +800,7 @@ class ChatService:
 
     @staticmethod
     async def approval_events(prepared: PreparedApproval):
+        budget = TurnBudget(prepared.reservation_id)
         config = {
             "configurable": {
                 "thread_id": prepared.thread_id,
@@ -710,6 +809,7 @@ class ChatService:
                 "model_id": prepared.model,
                 "mode": "agent",
                 "cancel_event": prepared.cancel,
+                "budget": budget,
                 "approved_action": prepared.action,
                 "stored_messages": prepared.stored_messages,
             }
@@ -721,6 +821,7 @@ class ChatService:
                 # action, this decision does not apply to it.
                 graph_input=Command(resume={prepared.interrupt_id: prepared.resume_payload}),
                 config=config,
+                budget=budget,
                 is_agent_mode=True,
                 approval_fallback={
                     "actionId": prepared.action_id,

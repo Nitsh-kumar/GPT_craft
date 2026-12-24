@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -35,8 +36,8 @@ export default defineConfig({
       command: `${python} -m app.db.migrate && ${python} -m uvicorn app.main:app --host 127.0.0.1 --port ${first + 1}`,
       cwd: path.join(here, '../../../backend'), url: `${api}/health`, reuseExistingServer: false,
       env: {
-        DATABASE_URL: `sqlite:///${path.join(data, 'app.db')}`, SECRET_KEY: 'only-for-this-local-test-run-0123456789',
-        GROQ_API_KEY: 'scripted-model', GROQ_BASE_URL: model, NO_PROXY: '127.0.0.1', FRONTEND_URL: web,
+        DATABASE_URL: `sqlite:///${path.join(data, 'app.db')}`, SECRET_KEY: randomUUID(),
+        GROQ_API_KEY: 'example', GROQ_BASE_URL: model, NO_PROXY: '127.0.0.1', FRONTEND_URL: web,
         GPTCRAFT_SINGLE_OPERATOR: 'true', GPTCRAFT_WORKSPACE_ROOT: path.join(data, 'workspace'),
         GENERATION_TIMEOUT_SECONDS: '6', CHAT_BURST_LIMIT: '100', GOOGLE_CLIENT_ID: '', SUPABASE_URL: '',
       },

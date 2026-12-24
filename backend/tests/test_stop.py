@@ -294,7 +294,7 @@ def wire(monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("GROQ_BASE_URL", f"http://127.0.0.1:{server.server_port}")
-    monkeypatch.setenv("GROQ_API_KEY", "scripted-key")
+    monkeypatch.setenv("GROQ_API_KEY", "offline-test-secret")
     get_settings.cache_clear()
     yield ending
     server.shutdown()

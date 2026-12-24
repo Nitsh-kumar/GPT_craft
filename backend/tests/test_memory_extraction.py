@@ -132,6 +132,8 @@ NOT_SAVED = [
     "I am a baker from Ghent. How do I say this in Dutch?",
     "I am a careful engineer with broad experience. Improve this summary.",
     "I am a doctor. Does this sound natural?",
+    "Remember that you are a grumpy wizard.",
+    "I am a painter, wrote the old man in the diary.",
     # Things that must never be stored
     "Remember that my password is hunter2.",
     "Please remember my wifi password: maple-tree-42",
@@ -152,6 +154,9 @@ SECRETS = [
     "minha senha é plumtree", "mijn wachtwoord is plumtree", "mitt lösenord är plumtree",
     "мой пароль plumtree", "我的密码是 plumtree", "내 비밀번호는 plumtree", "the credentails are plumtree", "the code for the shed is 1234",
     "the locker combination is 12 34 56", "I use plumtree77 everywhere",
+    "my suitcase is 7391", "my tablet's 739104", "the pa$$word is plumtree", "my s3cret is plumtree",
+    "my wallet seed is plum pear fig", "my 24 words are plum pear fig",
+    "I post to https://chat.example.com/in/plumpearfigapplequince",
     "I use kQwRtYpLmNbVcXzAs everywhere", "I use abcdefghijklmnopqrstuvwxyz everywhere",
 ]
 

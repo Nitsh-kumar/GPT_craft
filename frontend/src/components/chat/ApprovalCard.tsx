@@ -98,9 +98,12 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
   const nameStart = Math.max(targetPath.lastIndexOf('/'), targetPath.lastIndexOf('\\')) + 1;
   const hasDiff = Boolean(approval.diff?.trim());
 
+  // The server sends the limit only when it is not the normal one. Changing the command keeps it.
+  const secondsLimit = isCommand && typeof values.timeout === 'number' ? values.timeout : null;
+
   // Values that the special view does not already show in full.
   const listed = Object.entries(values).filter(([name]) => {
-    if (isCommand) return name !== 'command';
+    if (isCommand) return name !== 'command' && !(name === 'timeout' && secondsLimit !== null);
     if (kind === 'edit') return name !== 'path' && !(name === 'content' && hasDiff);
     return true;
   });
@@ -284,6 +287,13 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({ approval, onDecision
               <pre className={cn('min-w-0 flex-1 font-medium text-ink', wrapped)}><VisibleText text={command} /></pre>
             </div>
           </div>
+        )}
+
+        {secondsLimit !== null && (
+          <p data-testid="command-limit" className="text-ink-2">
+            This command is stopped after{' '}
+            <strong className="font-semibold text-ink">{secondsLimit} {secondsLimit === 1 ? 'second' : 'seconds'}</strong>.
+          </p>
         )}
 
         {kind === 'edit' && (

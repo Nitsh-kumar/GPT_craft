@@ -17,7 +17,7 @@ Python 3.14 with uv. Run `uv sync --locked` from `backend/`. The desktop app wil
 ## Tools and approvals
 
 - [`app/ai/tools/workspace.py`](app/ai/tools/workspace.py) has read tools (Tier 1) and edit and command tools (Tier 2). MCP tools count as Tier 2 unless configured otherwise. The built-in tools and local `stdio` MCP servers exist only with `GPTCRAFT_SINGLE_OPERATOR=true`.
-- Keep the limits: paths inside the workspace folder, 4,000 characters of output, a 30-second default per command, no interactive input. A command and everything it started end together ([`process.py`](app/ai/tools/process.py)).
+- Keep the limits: paths inside the workspace folder, 4,000 characters of output, a 30-second default per command, no interactive input. A command ends together with the programs it started that can be found, which is not all of them ([`process.py`](app/ai/tools/process.py)).
 - Tier 2 actions pause the graph, are stored, and continue only through `POST /chat/approval`. An approval runs once, and only for the action shown. Its outcome is recorded by [`app/services/actions.py`](app/services/actions.py), also when nobody is listening any more. Never report that nothing happened unless that is certain. Read [ADR 0003](../docs/adr/0003-hitl-interruption-and-approval-protocol.md) before changing this. In the desktop app, [one broker](../docs/adr/0009-one-permission-broker.md) will replace it.
 
 ## Tests

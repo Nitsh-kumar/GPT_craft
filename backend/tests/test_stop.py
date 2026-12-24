@@ -137,6 +137,43 @@ def test_time_limit_ends_the_command_and_says_so_in_the_reply(chat, monkeypatch,
     assert "Stopped before it finished" in told(model)[0]
 
 
+DETACH = ("import subprocess, sys; n = subprocess.DEVNULL; subprocess.Popen([sys.executable, '-c', "
+          "'import time; time.sleep(3)'], start_new_session=True, stdin=n, stdout=n, stderr=n); "
+          "open('begun.txt', 'w').write('x'); ")
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="A Windows job holds every program")
+SEPARATE = "started separately may still be running"
+
+
+@posix_only
+def test_stop_does_not_claim_that_a_detached_program_has_ended(chat, monkeypatch, workspace):
+    model = use_model(monkeypatch, StrictModel(script=[
+        [call("c1", "run_terminal_command", command=f'"{sys.executable}" -c "{DETACH}import time; time.sleep(9)"')], "next"]))
+    card = chat.card()
+    [action] = decide_then_leave(chat, card, (workspace / "begun.txt").exists)
+    assert action["status"] == "stopped" and SEPARATE in action["output"]
+    assert SEPARATE in chat.decide(card).json()["detail"]
+    chat.send("what happened?")
+    assert SEPARATE in told(model)[0]
+
+
+@posix_only
+def test_time_limit_does_not_claim_that_a_detached_program_has_ended(chat, monkeypatch, workspace):
+    monkeypatch.setenv("GPTCRAFT_COMMAND_TIMEOUT", "1")
+    use_model(monkeypatch, StrictModel(script=[
+        [call("c1", "run_terminal_command", command=f'"{sys.executable}" -c "{DETACH}import time; time.sleep(9)"')], "next"]))
+    [result] = pick(parse(chat.decide(chat.card())), "action_result")
+    assert result["status"] == "stopped" and SEPARATE in result["output"]
+
+
+def test_program_seen_running_after_its_command_makes_the_result_unknown(chat, monkeypatch, workspace):
+    from app.ai.tools import workspace as tools
+    from app.ai.tools.process import CommandResult
+    monkeypatch.setattr(tools, "run_command", lambda *args: CommandResult(0, "out", "", None, True, False))
+    use_model(monkeypatch, StrictModel(script=[[append_line("c1", "a.log")], "next"]))
+    [result] = pick(parse(chat.decide(chat.card())), "action_result")
+    assert result["status"] == "unknown" and result["exitCode"] == 0 and "still running" in result["output"]
+
+
 def test_command_over_its_own_limit_is_ended_with_everything_it_started(chat, monkeypatch, workspace):
     monkeypatch.setenv("GPTCRAFT_COMMAND_TIMEOUT", "1")
     use_model(monkeypatch, StrictModel(script=[[slow_command()], "next"]))

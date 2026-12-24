@@ -53,6 +53,41 @@ def test_stop_ends_every_process(tmp_path, command):
 
 
 @posix_only
+def test_command_that_ended_before_the_stop_keeps_its_result(tmp_path, monkeypatch):
+    """The command exits by itself after Stop was seen, but before a signal is sent."""
+    find = process.PosixProcesses.end
+
+    def late(self, *args):
+        time.sleep(0.5)
+        return find(self, *args)
+
+    monkeypatch.setattr(process.PosixProcesses, "end", late)
+    done = run_command("touch begun; sleep 0.2; exit 3", str(tmp_path), 20, stop_after(tmp_path / "begun"))
+    assert (done.ended_by, done.returncode, done.left_running) == (None, 3, False)
+
+
+@posix_only
+def test_command_that_answers_the_request_to_end_was_stopped(tmp_path):
+    done = run_command("trap 'exit 0' TERM; touch begun; sleep 5 & wait", str(tmp_path), 20,
+                       stop_after(tmp_path / "begun"))
+    assert (done.ended_by, done.returncode) == ("stop", 0)
+
+
+@posix_only
+def test_group_is_signalled_only_while_its_id_is_reserved(tmp_path, monkeypatch):
+    """Until the command is reaped, the system cannot give its id to another program."""
+    states, kill = [], os.killpg
+
+    def checked(group, number):
+        states.append(os.waitid(os.P_PID, group, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None)
+        return kill(group, number)
+
+    monkeypatch.setattr(process.os, "killpg", checked)
+    run_command("sleep 20 >/dev/null 2>&1 & exit 0", str(tmp_path), 20)
+    assert states and all(states)
+
+
+@posix_only
 def test_background_process_ends_with_its_command(tmp_path):
     done = run_command("(sleep 1; touch late) >/dev/null 2>&1 & echo ready", str(tmp_path), 20)
     assert (done.returncode, done.stdout, done.background_ended) == (0, "ready\n", True)
@@ -134,12 +169,18 @@ def test_windows_command_is_in_its_job_before_it_runs():
     assert job.options["creationflags"] & process.CREATE_SUSPENDED
     job.started(SimpleNamespace(_handle=7))
     assert api.log == [("create",), ("assign", "job", 7), ("resume", 7)]
-    assert job.running() and job.end(None) and not job.running()
-    assert ("terminate", "job") in api.log
+    assert job.running() and job.end(SimpleNamespace(wait=lambda timeout: process.ENDED_BY_US)).gone and not job.running()
+    assert ("terminate", "job", process.ENDED_BY_US) in api.log
+
+
+@pytest.mark.parametrize("code,stopped", [(0, False), (1, False), (process.ENDED_BY_US, True)])
+def test_windows_result_tells_whether_the_command_was_ended(code, stopped):
+    ended = process.WindowsProcesses(FakeJobs()).end(SimpleNamespace(wait=lambda timeout: code))
+    assert ended.interrupted is stopped
 
 
 def test_windows_failure_to_end_is_not_reported_as_ended():
-    assert process.WindowsProcesses(FakeJobs(fail="terminate")).end(None) is False
+    assert process.WindowsProcesses(FakeJobs(fail="terminate")).end(SimpleNamespace(wait=lambda timeout: 0)).gone is False
 
 
 @pytest.mark.parametrize("fail", ["assign", "resume"])

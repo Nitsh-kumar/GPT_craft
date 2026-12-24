@@ -22,7 +22,7 @@ GPTCraft is becoming an app that people install on a Mac or Windows PC ([ADR 000
 **Agent Studio** (the `agent` mode)
 - Tools to read, list and search files, to edit a file and to run a command, for one folder. The folder limit covers the file tools. A command gets only a path check, not a sandbox, so its approval matters most.
 - Edits and commands wait for approval. An approved action runs once. An edit is refused if the file changed after it was shown.
-- Stop ends a running command and the processes it started. The screen then says whether the action was stopped, had already finished, or has an unknown result. The outcome is saved, shown again after a reload and told to the model. This also holds for a lost connection and for the time limit. It is tested on a Mac and on Linux. The Windows part has only been tested with stand-ins for the Windows functions.
+- Stop ends a running command and the programs it started, as far as they can be found (see the known problems). The screen then says whether the action was stopped, had already finished, or has an unknown result. The outcome is saved, shown again after a reload and told to the model. This also holds for a lost connection and for the time limit. It is tested on a Mac and on Linux. The Windows part has only been tested with stand-ins for the Windows functions.
 - MCP servers over `stdio` and `sse`. Their tools need approval unless configured otherwise.
 - The built-in tools and local `stdio` MCP servers are **off by default**. `GPTCRAFT_SINGLE_OPERATOR=true` turns them on, for a trusted person on their own computer only.
 
@@ -38,7 +38,8 @@ GPTCraft is becoming an app that people install on a Mac or Windows PC ([ADR 000
 
 - The page stays blank if `VITE_SUPABASE_URL` is empty or not a valid address.
 - The sign-in and sign-up forms work only with a Supabase project. For development, `scripts/dev_podman.py open` signs in without one.
-- On a Mac, Stop cannot end a process that detached itself completely from its command. On no system can it take back a request that an MCP server already received. The result is then shown as unknown.
+- On a Mac and on Linux, a program that a command starts separately can go on running after Stop, after the time limit and after the command has finished. The app cannot always see it. After a stop it says that this is possible, and if it does see such a program it shows the result as unknown. This stays a limit until commands run in a sandbox.
+- Stop cannot take back a request that an MCP server already received. The result is unknown until the server answers.
 - After a reload, actions that needed no approval, such as reading a file, are missing from the conversation ([#37](https://github.com/Nitsh-kumar/GPT_craft/issues/37)).
 - An approved action has been seen twice on the screen, once as still running ([#40](https://github.com/Nitsh-kumar/GPT_craft/issues/40)).
 - Opening another conversation stops the reply that is being written ([#41](https://github.com/Nitsh-kumar/GPT_craft/issues/41)).

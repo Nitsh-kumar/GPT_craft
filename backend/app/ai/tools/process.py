@@ -1,9 +1,14 @@
-"""Run a shell command so that it and everything it starts can be ended.
+"""Run a shell command, and end it together with every program it started that can be found.
 
-POSIX: the command gets its own process group. It also inherits one end of a pipe, and
-the pipe closes only when every process holding it has exited, so a process that detached
-itself from the group is still noticed. Linux can also find and end it; macOS cannot.
-Windows: the command is put in a job object before it runs its first instruction.
+This is not a sandbox. On a Mac and on Linux a program can detach itself from its command
+and close everything it inherited. Nothing then connects the two, so it goes on running
+unseen. Callers must say so and never claim that everything has ended.
+
+POSIX: the command gets its own process group. It also inherits one end of a pipe, which
+stays open while a program holds it, so most programs that left the group are noticed.
+Linux can also find and end those; macOS cannot.
+Windows: the command is put in a job object before it runs its first instruction. Every
+program it starts belongs to the job.
 """
 import ctypes
 import locale
@@ -15,7 +20,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 MAX_CAPTURED_BYTES = 1024 * 1024
 POLL_SECONDS = 0.05
@@ -29,8 +34,14 @@ class CommandResult:
     stdout: str
     stderr: str
     ended_by: Optional[str]  # "stop", "timeout", or None if the command finished by itself.
-    left_running: bool  # A process it started could not be ended.
+    left_running: bool  # A process it started was seen and could not be ended.
     background_ended: bool  # It finished, and processes it had left behind were ended.
+
+
+class Ended(NamedTuple):
+    gone: bool  # No process is known to be running.
+    interrupted: bool  # The command itself was still running when it was ended.
+    others: bool  # It had exited by itself, and processes it had left behind were running.
 
 
 class PosixProcesses:
@@ -94,25 +105,43 @@ class PosixProcesses:
             except (ProcessLookupError, PermissionError):
                 pass
 
-    def end(self, process) -> bool:
-        """End every process. Returns False if one of them is still running."""
+    def exited(self, process) -> bool:
+        """Whether the command has exited. It is not reaped, which keeps its id from being reused."""
+        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+    def _freeze(self, process) -> bool:
+        """Pause the group. Returns False if the command had already exited by itself."""
+        self._send(signal.SIGSTOP, set())
+        deadline = time.monotonic() + END_GRACE_SECONDS
+        while time.monotonic() < deadline:
+            state = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WSTOPPED | os.WNOHANG | os.WNOWAIT)
+            if state is not None:
+                return state.si_code == os.CLD_STOPPED
+            time.sleep(0.001)
+        return True
+
+    def end(self, process) -> Ended:
+        """End every process that can be found."""
         def outside() -> set[int]:
             try:
                 return self._members() - {self._root}
             except (OSError, ValueError, subprocess.SubprocessError):
                 return set()  # The group is still ended.
 
-        others = outside()
-        self._send(signal.SIGTERM, others)
-        if self._gone(process, END_GRACE_SECONDS):
-            return True
-        # Ask again: a process may have started another one in the meantime.
-        self._send(signal.SIGKILL, outside())
-        return self._gone(process, END_WAIT_SECONDS)
+        interrupted = self._freeze(process)
+        others = not interrupted and self.running()
+        self._send(signal.SIGTERM, outside())
+        self._send(signal.SIGCONT, set())
+        gone = self._gone(process, END_GRACE_SECONDS)
+        if not gone:
+            # Look again: a process may have started another one in the meantime.
+            self._send(signal.SIGKILL, outside())
+            gone = self._gone(process, END_WAIT_SECONDS)
+        return Ended(gone, interrupted, others)
 
     def _gone(self, process, seconds) -> bool:
         deadline = time.monotonic() + seconds
-        while process.poll() is None or self.running():
+        while not self.exited(process) or self.running():
             if time.monotonic() >= deadline:
                 return False
             time.sleep(POLL_SECONDS / 5)
@@ -125,6 +154,7 @@ class PosixProcesses:
 
 
 CREATE_SUSPENDED = 0x4
+ENDED_BY_US = 0xE0470001  # An exit code that no command returns by itself.
 KILL_ON_JOB_CLOSE = 0x2000
 BASIC_ACCOUNTING, EXTENDED_LIMITS = 1, 9
 
@@ -187,8 +217,8 @@ class JobApi:
             job, BASIC_ACCOUNTING, ctypes.byref(found), ctypes.sizeof(found), None))
         return found.active
 
-    def terminate(self, job):
-        self._check(self._kernel.TerminateJobObject(job, 1))
+    def terminate(self, job, code):
+        self._check(self._kernel.TerminateJobObject(job, code))
 
     def close(self, job):
         self._kernel.CloseHandle(job)
@@ -208,9 +238,20 @@ class WindowsProcesses:
     def running(self) -> bool:
         return self._api.active(self._job) > 0
 
-    def end(self, process) -> bool:
+    def exited(self, process) -> bool:
+        return process.poll() is not None
+
+    def end(self, process) -> Ended:
+        gone = self._terminate()
         try:
-            self._api.terminate(self._job)
+            interrupted = process.wait(timeout=END_WAIT_SECONDS) == ENDED_BY_US
+        except subprocess.TimeoutExpired:
+            interrupted = True
+        return Ended(gone, interrupted, False)
+
+    def _terminate(self) -> bool:
+        try:
+            self._api.terminate(self._job, ENDED_BY_US)
             deadline = time.monotonic() + END_WAIT_SECONDS
             while self.running():
                 if time.monotonic() >= deadline:
@@ -258,7 +299,7 @@ def run_command(command: str, cwd: str, timeout: float, stopped: Callable[[], bo
             raise
         deadline = time.monotonic() + timeout
         ended_by = None
-        while process.poll() is None or any(output.is_alive() for output in outputs):
+        while not processes.exited(process) or any(output.is_alive() for output in outputs):
             if stopped():
                 ended_by = "stop"
             elif time.monotonic() >= deadline:
@@ -266,12 +307,15 @@ def run_command(command: str, cwd: str, timeout: float, stopped: Callable[[], bo
             if ended_by:
                 break
             time.sleep(POLL_SECONDS)
-        # Nothing may go on unseen after the command, or a later stop could not end it.
-        left = processes.running() and not (ended_by is None and _ends_soon(processes))
-        gone = processes.end(process) if left or ended_by else True
+        ended = Ended(gone=True, interrupted=False, others=False)
+        # What is left in the background is ended too, because a later stop would not reach it.
+        if ended_by or (processes.running() and not _ends_soon(processes)):
+            ended = processes.end(process)
+        if not ended.interrupted:
+            ended_by = None  # It finished by itself just before it would have been ended.
         return CommandResult(
             returncode=process.poll(), stdout=outputs[0].text(), stderr=outputs[1].text(), ended_by=ended_by,
-            left_running=not gone, background_ended=ended_by is None and left and gone)
+            left_running=not ended.gone, background_ended=ended.others and ended.gone)
     finally:
         processes.close()
 

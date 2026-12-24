@@ -13,7 +13,7 @@ from langgraph.errors import GraphBubbleUp
 from starlette.concurrency import run_in_threadpool
 
 from app.ai.tools import truncate_tool_output
-from app.ai.tools.outcomes import NOT_STARTED, UNKNOWN, action_outcome
+from app.ai.tools.outcomes import NOT_STARTED, REMAINS, UNKNOWN, action_outcome
 from app.db.crud_chat import ChatCRUD
 from app.db.models import AgentApproval
 from app.db.session import SessionLocal
@@ -123,7 +123,7 @@ _DECIDED = {
     "running": "This action was already approved and is still running.",
     "completed": "This action was already approved and has finished.",
     "failed": "This action was already approved. It ran and reported a problem.",
-    "stopped": "This action was already approved and was stopped before it finished. Anything it had already done remains.",
+    "stopped": f"This action was already approved and was stopped before it finished. {REMAINS}",
     "not_run": "This action was already approved, but the reply ended before it started. It was not run.",
     "unknown": "This action was already approved, but its result is not known. Check what it did before you try it again.",
 }

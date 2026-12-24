@@ -11,7 +11,7 @@ from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import interrupt
 
-from app.ai.tools.outcomes import NOT_STARTED, STILL_RUNNING, STOPPED
+from app.ai.tools.outcomes import NOT_STARTED, REMAINS, STILL_RUNNING, STOPPED
 from app.ai.tools.process import run_command
 
 MAX_TOOL_OUTPUT_CHARS = 4000
@@ -480,7 +480,7 @@ def run_terminal_command(
     """
     Execute a non-interactive shell command inside the workspace project root
     with human-in-the-loop approval, strict 30-second timeout, and output capture.
-    Processes it leaves in the background are ended when it finishes.
+    Programs it leaves in the background are ended when it finishes, if they can be found.
     command: shell command line string to execute
     rationale: natural-language explanation of why this command is being run
     timeout: optional execution timeout in seconds (defaults to 30)
@@ -565,9 +565,7 @@ def run_terminal_command(
     except Exception as exc:
         return f"Error executing command: {str(exc)}"
 
-    remains = "Anything it had already done remains."
-    if done.left_running:
-        remains = f"{STILL_RUNNING} {remains}"
+    remains = f"{STILL_RUNNING} Anything it had already done remains." if done.left_running else REMAINS
     if done.ended_by == "timeout":
         output_lines = [f"Error: Command timed out after {timeout_seconds} seconds. {remains}"]
     elif done.ended_by == "stop":
@@ -575,9 +573,9 @@ def run_terminal_command(
     else:
         output_lines = [f"Exit code: {done.returncode}"]
         if done.background_ended:
-            output_lines.append("Processes it left running in the background were ended.")
+            output_lines.append("Programs that were found still running in the background were ended.")
         elif done.left_running:
-            output_lines.append("A process it left in the background is still running.")
+            output_lines[0] += f". {STILL_RUNNING}"
     stdout_clean = done.stdout.strip()
     stderr_clean = done.stderr.strip()
 

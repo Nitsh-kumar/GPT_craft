@@ -11,12 +11,12 @@ from uuid import uuid4
 
 import anyio
 from fastapi import HTTPException
-from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, RemoveMessage, ToolMessage
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command, Interrupt
 from starlette.concurrency import run_in_threadpool
 
-from app.ai.graph.agent import agent, model_request, request_tokens
+from app.ai.graph.agent import NORMAL_ENDINGS, ReplyCut, agent, ended_normally, model_request, request_tokens
 from app.ai.graph.history import NOT_RUN, STORED_ID, stored_message, tool_note, unanswered_calls, without_repeats
 from app.ai.graph.tokens import text_tokens
 from app.ai.llm import CRAFT_MODES, resolve_model
@@ -35,7 +35,10 @@ logger = logging.getLogger(__name__)
 
 # With less than this left for the answer, a request is refused. The models also think within it.
 MIN_OUTPUT_TOKENS = 512
-CUT_SHORT = "\n\n*(This answer was cut short because little of today's token quota is left.)*"
+# Why an answer is incomplete, shown below it.
+SHORT_OF_QUOTA = "too little of today's token quota was left"
+AT_MAXIMUM = "it reached its maximum length"
+ENDED_EARLY = "it ended early"
 
 
 @dataclass(frozen=True)
@@ -488,6 +491,8 @@ class ChatService:
         usage_by_step: dict[object, int | None] = {}
         steps_with_output: set[object] = set()
         finish_reason = None
+        reply = None  # The model's newest message, put together from its parts.
+        reply_step = None
         total_usage = None
         settled = False
         emitted_tool_call_ids: set[str] = set()
@@ -553,16 +558,23 @@ class ChatService:
                             if msg_obj.content or msg_obj.tool_calls:
                                 steps_with_output.add(step)
                             finish_reason = msg_obj.response_metadata.get("finish_reason", finish_reason)
+                            is_part = isinstance(msg_obj, AIMessageChunk)
+                            reply = reply + msg_obj if is_part and step == reply_step else msg_obj
+                            reply_step = step
                             total_usage = (
                                 None if None in usage_by_step.values()
                                 else sum(n for n in usage_by_step.values() if n is not None)
                             )
 
-                        tool_calls = getattr(msg_obj, "tool_calls", None)
-                        if is_agent_mode and tool_calls:
-                            if getattr(msg_obj, "content", None) and isinstance(msg_obj, AIMessage):
-                                yield {"_sse_event": "thought", "thought": str(msg_obj.content)}
-                            for tc in tool_calls:
+                        has_calls = is_agent_mode and bool(getattr(msg_obj, "tool_calls", None))
+                        if has_calls and msg_obj.content:
+                            yield {"_sse_event": "thought", "thought": str(msg_obj.content)}
+                        # Calls are shown once the reply is complete. Those of a cut reply never run.
+                        if is_agent_mode and isinstance(msg_obj, AIMessage) and (
+                            ended_normally(reply)
+                            or not is_part and "finish_reason" not in reply.response_metadata
+                        ):
+                            for tc in reply.tool_calls:
                                 tc_id = tc.get("id") or f"act_{step_count + 1}"
                                 tc_name = tc.get("name") or ""
                                 if tc_name and tc_id not in emitted_tool_call_ids:
@@ -575,6 +587,7 @@ class ChatService:
                                         "args": tc.get("args", {}),
                                         "tier": get_tool_tier(tc_name),
                                     }
+                        if has_calls:
                             continue
 
                         if isinstance(msg_obj, ToolMessage):
@@ -644,14 +657,19 @@ class ChatService:
                     text = f"Action '{approval_fallback['toolName']}' {approval_fallback['decision']}ed: {last_tool_output}"
                     yield {"_sse_event": "token", "token": text}
 
-            if budget.is_limited and finish_reason == "length":
-                if not text.strip():
-                    raise OutOfQuota
-                text += CUT_SHORT
-                if is_agent_mode:
-                    yield {"_sse_event": "token", "token": CUT_SHORT}
+            if finish_reason and finish_reason not in NORMAL_ENDINGS:
+                if finish_reason != "length":
+                    cut = ENDED_EARLY
+                elif budget.is_limited:
+                    cut = SHORT_OF_QUOTA
                 else:
-                    yield {"type": "chunk", "content": CUT_SHORT}
+                    cut = AT_MAXIMUM
+                if not text.strip():
+                    raise OutOfQuota if cut is SHORT_OF_QUOTA else ReplyCut(
+                        f"There is no answer: {cut}. Please try again.")
+                note = f"\n\n*(This answer is incomplete: {cut}.)*"
+                text += note
+                yield {"_sse_event": "token", "token": note} if is_agent_mode else {"type": "chunk", "content": note}
 
             if not text:
                 raise RuntimeError("Provider returned no assistant text")
@@ -702,6 +720,8 @@ class ChatService:
                 error_msg = "AI provider is not configured. Please try again later."
             elif isinstance(exc, OutOfQuota):
                 error_msg = "Your daily token quota ran out before the answer was finished."
+            elif isinstance(exc, ReplyCut):
+                error_msg = str(exc)
             elif isinstance(exc, ReplyBrokeOff):
                 error_msg = "The reply broke off before it was complete. Please try again."
             elif isinstance(exc, TimeoutError):

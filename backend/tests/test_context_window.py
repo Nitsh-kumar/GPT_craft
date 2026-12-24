@@ -1,19 +1,23 @@
 """What each request to the model holds, what it may cost, and which chat a reply belongs to."""
+import asyncio
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import Field
 
-from app.db.crud_token import TokenUsageCRUD, utc_now
-from app.db.models import DailyQuota, Message, QuotaReservation
+from app.core.config import get_settings
+from app.db.crud_chat import ChatCRUD
+from app.db.crud_token import AssistantReply, TokenUsageCRUD, utc_now
+from app.db.models import AgentApproval, Conversation, DailyQuota, QuotaReservation
 from app.db.session import SessionLocal, engine
 from tests.test_approval_safety import (  # noqa: F401  (fixtures)
-    ScriptedModel, StrictModel, append_line, call, chat, model, parse, pick, refill, use_model, workspace,
+    Session, StrictModel, append_line, call, chat, model, parse, pick, refill, runs, use_model, workspace,
 )
 
 @pytest.fixture
@@ -196,9 +200,9 @@ def test_little_quota_gives_a_shorter_answer_that_says_so(chat, monkeypatch):
     limit = model.limits[-1]
     assert 512 <= limit < 1024
     assert "brief" in system(model)
-    assert "cut short" in "".join(e["token"] for e in pick(events, "token"))
+    assert "quota was left" in "".join(e["token"] for e in pick(events, "token"))
     history = chat.client.get(f"/chat/{chat.conversation_id}/history", headers=chat.headers).json()
-    assert "cut short" in history[-1]["content"]
+    assert "quota was left" in history[-1]["content"]
     set_quota(chat, 300)
     assert chat.post("hello").status_code == 402
     assert len(model.seen) == 2
@@ -313,3 +317,176 @@ def test_json_reply_in_agent_mode_is_unchanged(chat, monkeypatch):
     use_model(monkeypatch, StrictModel(script=["fine"]))
     reply = chat.client.post("/chat", headers=chat.headers, json={"message": "hello", "mode": "agent"})
     assert reply.status_code == 200 and reply.json()["response"] == "fine"
+
+
+# A reply that did not finish normally
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    """A real HTTP server behind the real client. Each reply is a list of deltas and a finish reason."""
+    script = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            streamed = json.loads(self.rfile.read(int(self.headers["Content-Length"]))).get("stream")
+            deltas, reason = script.pop(0) if script else ([{"content": "fine"}], "stop")
+            usage = {"prompt_tokens": 60, "completion_tokens": 40, "total_tokens": 100}
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream" if streamed else "application/json")
+            self.end_headers()
+            if not streamed:
+                message = {"role": "assistant", **deltas[0]}
+                self.wfile.write(json.dumps({"id": "c", "object": "chat.completion", "created": 1, "model": "m",
+                    "usage": usage, "choices": [{"index": 0, "message": message, "finish_reason": reason}]}).encode())
+                return
+            for delta, end in [*((d, None) for d in deltas), ({}, reason)]:
+                frame = {"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                         "choices": [{"index": 0, "delta": delta, "finish_reason": end}]}
+                if delta == {}:
+                    frame["x_groq"] = {"id": "r", "usage": usage}
+                self.wfile.write(b"data: " + json.dumps(frame).encode() + b"\n\n")
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("GROQ_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("GROQ_API_KEY", "offline-test-secret")
+    get_settings.cache_clear()
+    yield script
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def real_chat(client, registered, workspace, provider):
+    data, headers = registered()
+    session = Session(client, headers, data["user"]["id"])
+    set_quota(session, 100_000)
+    return session
+
+
+def calling(*calls):
+    return {"tool_calls": [{"index": i, "id": f"c{i}", "type": "function", "function": {"name": name, "arguments": args}}
+                           for i, (name, args) in enumerate(calls)]}
+
+
+READ = ("read_workspace_file", '{"path": "one.txt"}')
+CUT = {
+    "command": [("run_terminal_command", '{"rationale": "r", "command": "echo half')],
+    "edit": [("edit_workspace_file", '{"path": "one.txt", "content": "half a li')],
+    "read": [("list_workspace_directory", '{"path": "."')],
+    "last-of-several": [READ, ("read_workspace_file", '{"path": "one.t')],
+}
+
+
+def nothing_was_used(chat, workspace, events):
+    assert not {"action_call", "action_result", "approval_required", "done"} & {name for name, _ in events}
+    assert "not run" in pick(events, "error")[0]["error"]
+    assert (workspace / "one.txt").read_text() == "first"
+    with SessionLocal() as db:
+        assert db.query(AgentApproval).filter_by(status="pending").count() == 0
+        assert db.query(QuotaReservation).filter_by(status="pending").count() == 0
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter", None])
+@pytest.mark.parametrize("calls", CUT.values(), ids=CUT)
+def test_calls_of_a_cut_reply_are_never_used(real_chat, workspace, provider, calls, reason):
+    (workspace / "one.txt").write_text("first")
+    provider.append(([calling(*calls)], reason))
+    events = parse(real_chat.post(TASK))
+    nothing_was_used(real_chat, workspace, events)
+    assert quota(real_chat) == 100_000 - 100
+    real_chat.conversation_id = pick(events, "start")[0]["conversationId"]
+    assert pick(real_chat.send("again"), "done")[0]["status"] == "completed"
+
+
+def test_action_cut_for_lack_of_quota_says_so(real_chat, workspace, provider):
+    (workspace / "one.txt").write_text("first")
+    real_chat.send("hello")
+    set_quota(real_chat, newest_reservation(real_chat) - 200)
+    provider.append(([calling(*CUT["edit"])], "length"))
+    real_chat.conversation_id = None
+    events = parse(real_chat.post("hello"))
+    nothing_was_used(real_chat, workspace, events)
+    assert "quota" in pick(events, "error")[0]["error"]
+
+
+def test_calls_of_a_cut_reply_after_an_approval_are_never_used(real_chat, workspace, provider):
+    (workspace / "one.txt").write_text("first")
+    line = append_line("c0", "a.log")
+    provider += [([calling((line["name"], json.dumps(line["args"])))], "tool_calls"),
+                 ([calling(*CUT["edit"])], "length")]
+    card = real_chat.card()
+    events = parse(real_chat.decide(card))
+    assert [r["status"] for r in pick(events, "action_result")] == ["completed"]
+    nothing_was_used(real_chat, workspace, [e for e in events if e[0] != "action_result"])
+    assert runs(workspace, "a.log") == 1
+    assert quota(real_chat) == 100_000 - 200
+    assert pick(real_chat.send("again"), "done")[0]["status"] == "completed"
+
+
+def test_complete_calls_are_announced_with_all_their_arguments(real_chat, workspace, provider):
+    (workspace / "one.txt").write_text("first")
+    first = calling(("read_workspace_file", '{"path": "on'))
+    rest = {"tool_calls": [{"index": 0, "function": {"arguments": 'e.txt"}'}}]}
+    provider.append(([first, rest], "tool_calls"))
+    events = real_chat.send()
+    assert [e["args"] for e in pick(events, "action_call")] == [{"path": "one.txt"}]
+    assert [e["output"] for e in pick(events, "action_result")] == ["1: first"]
+
+
+@pytest.mark.parametrize("reason", ["length", None])
+def test_calls_of_a_cut_reply_that_was_not_streamed_are_never_used(provider, workspace, reason):
+    from app.ai.graph.agent import ReplyCut, agent
+    provider.append(([calling(("list_workspace_directory", "{}"))], reason))
+    with pytest.raises(ReplyCut):
+        asyncio.run(agent.ainvoke({"messages": [HumanMessage("go")]}, {"configurable": {"mode": "agent"}}))
+
+
+@pytest.mark.parametrize("mode", ["standard", "agent"])
+@pytest.mark.parametrize("reason,note", [("length", "maximum length"), ("content_filter", "ended early"), ("stop", None)])
+def test_cut_answer_says_why(real_chat, provider, mode, reason, note):
+    provider.append(([{"content": "Half a sen"}], reason))
+    text = real_chat.post("hello", mode).text
+    [reply] = [m["content"] for m in real_chat.client.get("/chat/1/history", headers=real_chat.headers).json()
+               if m["role"] == "assistant"]
+    assert (note in reply and note in text) if note else reply == "Half a sen"
+
+
+def test_reply_cut_before_any_text_says_why(real_chat, provider):
+    provider.append(([{"content": ""}], "length"))
+    assert "maximum length" in pick(parse(real_chat.post("hello")), "error")[0]["error"]
+
+
+# Parallel work in one chat
+
+
+def test_decisions_messages_and_replies_in_one_chat_do_not_block_each_other(chat, monkeypatch, own_connections):
+    monkeypatch.setattr(get_settings(), "chat_burst_limit", 100_000)
+    set_quota(chat, 400_000)
+    with SessionLocal() as db:
+        conversation = Conversation(user_id=chat.user_id, title="x")
+        db.add(conversation)
+        db.commit()
+        where = conversation.id, conversation.thread_id
+
+    def work(worker):
+        for turn in range(12):
+            with SessionLocal() as db:
+                action = f"a{worker}-{turn}"
+                ChatCRUD.create_approval(db, action, *where, chat.user_id, "t", 2, {}, "")
+                ChatCRUD.claim_approval(db, action, "approve")  # Same transaction as reserve().
+                reservation = TokenUsageCRUD.reserve(db, chat.user_id, "hyper", 900)
+            with SessionLocal() as db:
+                ChatCRUD.start_turn(db, chat.user_id, "m", *where)
+            with SessionLocal() as db:
+                TokenUsageCRUD.finish(db, reservation, outcome="succeeded", tokens_used=700,
+                                      assistant=AssistantReply(*where, "r", "m", "agent"))
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(work, range(8)))
+    assert quota(chat) == 400_000 - 8 * 12 * 700

@@ -109,6 +109,38 @@ def request_tokens(request: List[BaseMessage], mode: str) -> int:
     )
 
 
+NORMAL_ENDINGS = {"stop", "tool_calls", "function_call"}
+
+
+class ReplyCut(Exception):
+    """A reply ended before it was complete. The message is written for the user."""
+
+
+def ended_normally(message: BaseMessage) -> bool:
+    """A provider that gives no reason, or null, has not said that the reply is complete."""
+    return message.response_metadata.get("finish_reason") in NORMAL_ENDINGS
+
+
+def check_calls(response, from_provider: bool, short_of_quota: bool) -> None:
+    """Refuse the tool calls of a reply that was cut.
+
+    The client library closes the brackets of half-written arguments, so a cut command or
+    file looks complete. Only the reason why the reply ended shows the difference. Models
+    that answer without a request, such as test fakes, may leave the reason out.
+    """
+    if not (response.tool_calls or response.invalid_tool_calls) or ended_normally(response):
+        return
+    reason = response.response_metadata.get("finish_reason")
+    if reason == "length" and short_of_quota:
+        raise ReplyCut("Too little of today's token quota was left to complete the action, so it was not run.")
+    if reason == "length":
+        raise ReplyCut("The reply reached its maximum length before its action was complete, so that action was "
+                       "not run. Try asking for a smaller step.")
+    if reason or from_provider:
+        raise ReplyCut("The reply ended before its action was complete, so that action was not run. "
+                       "Please try again.")
+
+
 async def chatbot_node(state: AgentState, config: RunnableConfig):
     """
     Async reasoning node:
@@ -136,7 +168,20 @@ async def chatbot_node(state: AgentState, config: RunnableConfig):
 
     # Request-scoped transport closes sockets even when the graph is cancelled.
     watch = ReplyWatch()
-    async with httpx.AsyncClient(timeout=timeout_seconds, event_hooks=watch.hooks) as transport:
+    answers = []
+
+    async def note_answer(answer):
+        answers.append(answer.status_code)
+
+    def accept(response):
+        watch.check(response)
+        if budget:
+            budget.after_call(response)
+        check_calls(response, from_provider=bool(answers), short_of_quota=output_limit is not None)
+        return {"messages": [response]}
+
+    hooks = {"response": [*watch.hooks["response"], note_answer]}
+    async with httpx.AsyncClient(timeout=timeout_seconds, event_hooks=hooks) as transport:
         llm = get_llm(
             tier=user_tier,
             model_id=model_id,
@@ -149,11 +194,7 @@ async def chatbot_node(state: AgentState, config: RunnableConfig):
             llm_with_tools = llm_with_tools.bind(max_tokens=output_limit)
 
         if cancel_event is None:
-            response = await llm_with_tools.ainvoke(messages, config=config)
-            watch.check(response)
-            if budget:
-                budget.after_call(response)
-            return {"messages": [response]}
+            return accept(await llm_with_tools.ainvoke(messages, config=config))
 
         generation = asyncio.create_task(llm_with_tools.ainvoke(messages, config=config))
         cancelled = asyncio.create_task(cancel_event.wait())
@@ -167,16 +208,11 @@ async def chatbot_node(state: AgentState, config: RunnableConfig):
                 raise asyncio.CancelledError
             if generation not in done:
                 raise TimeoutError("Generation deadline exceeded")
-            response = generation.result()
-            watch.check(response)
+            return accept(generation.result())
         finally:
             generation.cancel()
             cancelled.cancel()
             await asyncio.gather(generation, cancelled, return_exceptions=True)
-
-    if budget:
-        budget.after_call(response)
-    return {"messages": [response]}
 
 
 def needs_approval(tool) -> bool:

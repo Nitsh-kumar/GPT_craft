@@ -734,8 +734,8 @@ def test_conversation_recovers_after_a_malformed_call(chat, monkeypatch):
     assert pick(chat.send("again"), "error") == []
 
 
-def test_provider_messages_pairs_repeated_and_misplaced_results():
-    from app.ai.graph.history import provider_messages
+def test_context_window_pairs_repeated_and_misplaced_results():
+    from app.ai.graph.history import context_window
 
     def ai(*ids):
         return AIMessage(content="", tool_calls=[call(i, "read_workspace_file") for i in ids])
@@ -747,10 +747,10 @@ def test_provider_messages_pairs_repeated_and_misplaced_results():
         tool("x", "orphan"), ai("c1", "c2"), HumanMessage("aside"), tool("c2", "two"), tool("c1", "one"),
         ai("c1"), tool("c1", "again"), tool("c1", "extra"), HumanMessage("end"),
     ]
-    result = provider_messages(messages, 10)
+    result = context_window(messages, 10, 6000).messages
     assert [m.content for m in result] == ["", "one", "two", "aside", "", "again", "end"]
-    assert [m.content for m in provider_messages(messages, 2)] == ["end"]
-    assert [m.content for m in provider_messages(messages, 3)] == ["", "again", "end"]
+    assert [m.content for m in context_window(messages, 2, 6000).messages] == ["end"]
+    assert [m.content for m in context_window(messages, 3, 6000).messages] == ["", "again", "end"]
 
 
 # Upgrading a database from an older release

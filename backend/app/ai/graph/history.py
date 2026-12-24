@@ -103,7 +103,7 @@ class Window:
     steps_left_out: int  # Steps of the current turn that are missing.
 
 
-def context_window(messages: list[BaseMessage], limit: int, tokens: int | None = None) -> Window:
+def context_window(messages: list[BaseMessage], limit: int, tokens: int) -> Window:
     """Choose what the model gets: the current request, then the newest messages that fit.
 
     The newest user message started the current turn, so it is always there and whole. So
@@ -123,10 +123,10 @@ def context_window(messages: list[BaseMessage], limit: int, tokens: int | None =
             first = index
             continue
         newest_step = index == len(groups) - 1
-        if newest_step and tokens is not None:
+        if newest_step:
             group = _shorten_results(group, tokens)
-        size = sum(map(message_tokens, group)) if tokens is not None else 0
-        if not newest_step and (count + len(group) > limit or (tokens is not None and cost + size > tokens)):
+        size = sum(map(message_tokens, group))
+        if not newest_step and (count + len(group) > limit or cost + size > tokens):
             break
         kept.append(group)
         first = index
@@ -140,11 +140,6 @@ def context_window(messages: list[BaseMessage], limit: int, tokens: int | None =
         messages_left_out=first > 0 if start is None else min(first, start) > 0,
         steps_left_out=steps_left_out if start is not None else 0,
     )
-
-
-def provider_messages(messages: list[BaseMessage], limit: int) -> list[BaseMessage]:
-    """Return only the messages of `context_window`, without a limit on their size."""
-    return context_window(messages, limit).messages
 
 
 STORED_ID = "message-"  # The saved state names each user message after its row, so none is added twice.

@@ -41,7 +41,7 @@ test('Stop ends an approved command, and the screen says so, also after a reload
   const check = async () => {
     await expect(overall(page)).toHaveText('Stopped');
     await expect(status(page, 'run_terminal_command')).toHaveText('Stopped');
-    await expect(page.getByTestId('agent-action-telemetry')).toContainText('Anything it had already done remains');
+    await expect(page.getByTestId('agent-action-telemetry')).toContainText('started separately may still be running');
     await expect(page.getByTestId('telemetry-actions-count')).toHaveText('1 tool call');
     await expect(page.getByTestId('approval-card')).toHaveCount(0);
     await expect(page.getByText('Aborted')).toHaveCount(0);

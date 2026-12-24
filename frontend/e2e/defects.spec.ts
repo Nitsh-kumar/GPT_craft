@@ -1202,6 +1202,12 @@ test.describe('what became of an approved action', () => {
     await expect(page.getByTestId('chat-input')).toBeEnabled();
   });
 
+  test('Stop before the server answered does not leave a request that waits for approval', async ({ page }) => {
+    await stopDuring(page, [[stored('running')]], true);
+    await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Running');
+    await expect(page.getByTestId('approval-approve-btn')).toHaveCount(0);
+  });
+
   test('Stop without an answer from the server claims nothing', async ({ page }) => {
     await stopDuring(page, [null]);
     await expect(page.getByTestId('telemetry-status-badge')).toHaveText('Result unknown');

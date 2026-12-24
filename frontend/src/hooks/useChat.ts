@@ -325,6 +325,9 @@ export const useChat = () => {
     const check = new AbortController();
     abortControllerRef.current = check;
     stopped.abort();
+    // The answer was sent, so this is no longer a request that waits for one.
+    setMessages((prev) => prev.map((msg) => (msg.approvalRequired?.actionId === decision.actionId
+      ? { ...msg, approvalRequired: { ...msg.approvalRequired, answerUnknown: true } } : msg)));
     void settleDecision(decision, check.signal).finally(() => {
       if (abortControllerRef.current !== check) return;
       abortControllerRef.current = null;

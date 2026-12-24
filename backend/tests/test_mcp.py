@@ -10,14 +10,15 @@ from app.ai.mcp.adapter import (
     json_schema_to_pydantic_model,
     mcp_tool_to_structured_tool,
 )
-from app.ai.mcp.manager import MCPManager, MCPTimeoutError, StdioMCPClient
+from app.ai.mcp.manager import MCPError, MCPManager, MCPTimeoutError, StdioMCPClient
 from app.ai.tools.workspace import MAX_TOOL_OUTPUT_CHARS, TOOL_CAPABILITY_TIERS, get_tool_tier
 
 
 def test_mcp_config_loading_handles_missing_and_valid_files(tmp_path):
     missing = tmp_path / "does_not_exist.json"
     manager = MCPManager()
-    assert manager.load_config(missing) == {"mcpServers": {}}
+    with pytest.raises(MCPError, match="does not exist"):
+        manager.load_config(missing)
 
     empty_file = tmp_path / "empty.json"
     empty_file.write_text("", encoding="utf-8")

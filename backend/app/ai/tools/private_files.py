@@ -8,6 +8,12 @@ Names decide, because most secrets cannot be recognised by their content. Three 
 known names (FILES), known places (PLACES), and data or text files that are named after
 secrets (_named_after_secrets). Source files about secrets, such as credentials.py, stay
 readable. A hard link from outside the workspace cannot be traced to its other name.
+
+Readable on purpose, although they can hold a secret: docker-compose.yml, config/database.yml,
+application.properties, appsettings.json, settings.py, config.json, .gitconfig and shell
+start-up files. They are ordinary parts of a project that are normally shared, with the secrets
+kept elsewhere, and the assistant could hardly help with a project without them. The same is
+true of pages in a docs folder. Files that are not text, such as archives, are never read.
 """
 import os
 import re
@@ -23,12 +29,13 @@ STAGE = r"(local|prod(uction)?|dev(elopment)?|stag(e|ing)|test(ing)?|qa|live)"
 # (what it is, names), compared with the whole file name in lower case.
 FILES = [(reason, re.compile(pattern)) for reason, pattern in (
     ("environment settings", r"\.env(\d*|[._ -].*)|.*\.env|\.envrc(\..*)?|\.flaskenv|\.dev\.vars(\..*)?"
-                             rf"|env\.({STAGE}|txt)"),
+                             rf"|env|env\.({STAGE}|txt|sh|jsonc?|ya?ml|toml|ini|cfg)|\.environment|environment\.{STAGE}"),
     ("a private key or certificate",
      r".*\.(pem|key|p8|p12|pfx|pkcs12|p7b|p7c|der|crt|cer|jks|jceks|keystore|truststore|bks|ppk|kdbx?|keytab|ovpn"
      r"|gpg|pgp|mobileprovision|keychain(-db)?)|id_(rsa|dsa|ecdsa|ed25519)[\w-]*|ssh_host_\w+_key"),
     ("credentials",
-     r"[._]netrc|\.npmrc|\.yarnrc(\.yml)?|\.pypirc|pip\.conf|\.pgpass|pgpass\.conf|\.my\.cnf|\.mylogin\.cnf"
+     r"rootkey\.csv|wallet\.dat|claude_desktop_config\.json|.*\.har"
+     r"|[._]netrc|\.npmrc|\.yarnrc(\.yml)?|\.pypirc|pip\.conf|\.pgpass|pgpass\.conf|\.my\.cnf|\.mylogin\.cnf"
      r"|\.htpasswd|\.dockercfg|\.dockerconfigjson|\.s3cfg|\.boto|\.terraformrc|terraform\.rc|\.vault[_-]pass"
      r"|(.*\.)?kubeconfig|rclone\.conf|local\.settings\.json|wp-config\.php|.*\.tfstate|.*\.tfvars(\.json)?"
      rf"|appsettings\.{STAGE}\.json|\.?mcp(_servers)?\.json|\.claude\.json|\.curlrc|\.wgetrc|\.msmtprc|\.smbcredentials"
@@ -36,7 +43,7 @@ FILES = [(reason, re.compile(pattern)) for reason, pattern in (
      r"|(.*[._-])?service[_-]?account([_-]?keys?)?([._-].*)?\.json|.*firebase-adminsdk.*\.json"
      r"|msal_token_cache\.\w+|\..+_history"),
     ("a database",
-     r"(.*[._-])?(dump|backup)\.sql|.*\.dump|.*\.(db|db3|sqlite|sqlite3|sqlitedb|s3db|sl3|duckdb|mdb|accdb|mdf|ldf|rdb|realm|ibd|myd)"
+     r"(.*[._-])?(dump|backup)\.sql|(?!.*(seed|test|sample|example|demo|mock|fixture))(.*[._-])?data\.sql|.*\.dump|.*\.(db|db3|sqlite|sqlite3|sqlitedb|s3db|sl3|duckdb|mdb|accdb|mdf|ldf|rdb|realm|ibd|myd)"
      r"([.-](wal|shm|journal|migrate|lock))?"),
 )]
 
@@ -48,23 +55,26 @@ PLACES = [(reason, re.compile(pattern)) for reason, pattern in (
     ("credentials",
      r"(^|/)(\.(ssh|gnupg|password-store|kube|oci|terraform\.d|hg)/|\.config/(gcloud|gh|op|rclone)/"
      r"|\.aws/(config$|sso/|cli/)|\.docker/config\.json$|\.m2/settings|\.gradle/gradle\.properties$"
-     r"|\.bundle/config$|\.(composer|codex)/auth\.json$)|^auth\.json$"),
+     r"|\.bundle/config$|\.idea/datasources|\.(composer|codex)/auth\.json$)|^auth\.json$"),
 )]
 
 # Compared with the words of a name: "prod-secrets.json" and "prodSecrets.json" are "prod secrets".
 SECRET = (r"(client )?secrets?( keys?)?|credentials?|creds|passwords?|passwd|passphrases?|pass phrases?|privkey"
-          r"|(api|access|private|auth|signing|encryption|master) ?keys?"
+          r"|(recovery|backup) codes?|seed phrases?"
+          r"|(api|access|private|auth|signing|encryption|master|root|aws|ssh) ?keys?"
           r"|(api|access|auth|oauth|refresh|session|bearer|id) ?tokens?")
 SECRET_WORDS = re.compile(rf"\b({SECRET})\b")
-SECRET_FOLDER = re.compile(rf"({STAGE} |app )?({SECRET})( {STAGE})?")
+ONLY_SECRETS = re.compile(rf"({STAGE} |app |my )?({SECRET})( {STAGE})?")
 # Other files with tokens in their name are often about design or language models, for example
 # tokens.json and token_counts.json. Only a name that ends with the word counts here.
 TOKEN = re.compile(r"(.* )?token")
 TOKENS_AS_TEXT = re.compile(r"(.* )?tokens?")
 # These words say that the file is about secrets and does not hold them.
-ABOUT = re.compile(r"\b(reset|forgot(ten)?|changed?|recovery|policy|rules|strength|schema|external|sealed"
+ABOUT = re.compile(r"\b(reset|forgot(ten)?|changed?|recovery(?! codes?)|policy|rules|strength|schema|external|sealed"
                    r"|design|theme|colou?rs?)\b")
 ORDINARY_PLACES = re.compile(r"(^|/)(\.github|locales?|i18n|lang|translations|schemas?)/")
+DOCUMENT = re.compile(r"md|markdown|rst|adoc|org")
+DOCUMENTATION = re.compile(r"(^|/)(docs?|documentation|website|guides?)/")
 PROJECT_FILES = re.compile(
     r"(package(-lock)?|project|tsconfig.*|composer|deno|biome)\.jsonc?|(pyproject|cargo)\.toml|(chart|kustomization)\.yaml"
     r"|cmakelists\.txt|requirements.*\.txt|(makefile|dockerfile|license|readme|codeowners)(\..*)?"
@@ -75,10 +85,15 @@ PROJECT_FILES = re.compile(
 EXAMPLE = r"(example|sample|template|tmpl|tpl|dist)"
 TEMPLATE = re.compile(rf"(.*[._-])?{EXAMPLE}(\.(env|tfvars|{DATA}))?")
 
-# A key at the start of the file, or on a line of its own that is followed by key data.
+# A key at the start of the file, on a line of its own, or inside a value such as the
+# "private_key" of a JSON file. The last two need key data after the marker, because source
+# code and documents mention the marker alone.
 KEY = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY|PuTTY-User-Key-File-)"
                  rb"|(?s:.*?)\n[ \t]*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----[ \t\r]*\n[ \t]*([A-Za-z0-9+/=]{8}|[\w-]+: )"
-                 rb"|AGE-SECRET-KEY-1)")
+                 rb"|AGE-SECRET-KEY-1)"
+                 rb"|(?s:.*?)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----(\\+[rn]|\s)*[A-Za-z0-9+/=]{20}")
+# Compressed files and archives that may have no zero byte near their start.
+PACKED = re.compile(rb"\x1f\x8b|BZh|\xfd7zXZ|\x28\xb5\x2f\xfd|7z\xbc\xaf|Rar!|PK[\x03\x05]|!<arch>|%PDF-")
 CHECKED_START = 16 * 1024
 
 MAX_ENTRIES = 50_000
@@ -125,9 +140,13 @@ def _named_after_secrets(parts: list[str], names: set[str]) -> bool:
     endings = {name.lstrip(".").rpartition(".")[::2] for name in names}
     # Without an ending, or with one that only says where it is used: "secrets", "secrets.prod".
     bare = any(not stem or re.fullmatch(STAGE, ending) for stem, ending in endings)
+    if any(DOCUMENT.fullmatch(ending) for _, ending in endings):
+        # Many documents are about secrets. A list of them has no other word in its name.
+        return (not DOCUMENTATION.search(_plain("/".join(parts)))
+                and bool(ONLY_SECRETS.fullmatch(_words(parts[-1].rpartition(".")[0]))))
     if not bare and not any(re.fullmatch(DATA, ending) for _, ending in endings):
         return False
-    if any(SECRET_FOLDER.fullmatch(_words(folder)) for folder in parts[:-1]):
+    if any(ONLY_SECRETS.fullmatch(_words(folder)) for folder in parts[:-1]):
         return True
     words = _words(parts[-1])
     if ABOUT.search(words):
@@ -135,7 +154,7 @@ def _named_after_secrets(parts: list[str], names: set[str]) -> bool:
     if SECRET_WORDS.search(words):
         return True
     subject = re.sub(rf"( ({DATA}|{STAGE}|bak|old|backup|copy))+$", "", words)
-    is_text = bare or any(ending in ("txt", "text", "csv") for _, ending in endings)
+    is_text = bare or any(ending in ("txt", "text") for _, ending in endings)
     return bool((TOKENS_AS_TEXT if is_text else TOKEN).fullmatch(subject))
 
 
@@ -200,6 +219,11 @@ def _holds_key_or_database(start: bytes) -> bool:
     return bool(KEY.match(re.sub(rb"^(\xef\xbb\xbf|\xff\xfe|\xfe\xff)+", b"", start.replace(b"\0", b""))))
 
 
+def _is_text(start: bytes) -> bool:
+    is_utf16 = start.startswith((b"\xff\xfe", b"\xfe\xff"))
+    return is_utf16 or not (b"\0" in start or PACKED.match(start))
+
+
 class ReadableFiles:
     """Opens files of the workspace for the model, and refuses private ones."""
 
@@ -223,8 +247,11 @@ class ReadableFiles:
                 raise PrivateFile(reason)
             if found.st_nlink > 1:
                 self._check_other_names((found.st_dev, found.st_ino))
-            if _holds_key_or_database(handle.read(CHECKED_START)):
+            start = handle.read(CHECKED_START)
+            if _holds_key_or_database(start):
                 raise PrivateFile("a private key or a database")
+            if not _is_text(start):
+                raise OSError("It is not a text file")
             handle.seek(0)
         except BaseException:
             handle.close()

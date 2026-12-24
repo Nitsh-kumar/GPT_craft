@@ -1,8 +1,11 @@
 """What the built-in tools keep from the model, and what a command gets and is allowed to use."""
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -53,6 +56,9 @@ PRIVATE = [
     "env.local", "secrets.prod", "prod-secrets/app.toml", "credentials_old.json", "credentials.json.20240102", "auth/creds.yaml",
     "token.json", "github-token", "tokens.txt", "accessTokens.json", "auth_tokens.json", ".vault-token", ".vault_pass",
     "Secrets.plist", "private-key.json", "server.key.txt", "id_rsa.txt", "locales/.env", "my secret.txt", "dump.sql", "prod-backup.sql", "site.dump",
+    "Passwords.md", "secrets.md", "notes/api-keys.md", "my-passwords.md", "recovery-codes.txt", "backup_codes.txt",
+    "rootkey.csv", "aws_keys.csv", "wallet.dat", "env", "env.sh", "env.json", "env.yaml", "environment.prod",
+    "claude_desktop_config.json", ".idea/dataSources.local.xml", "data.sql", "prod_data.sql", "session.har",
     "app.db", "app.db-wal", "data.sqlite3", "data.SQLITE", "cache.duckdb", "app.db.bak",
 ]
 ORDINARY = [
@@ -66,6 +72,9 @@ ORDINARY = [
     "secrets/__init__.py", "secrets/Makefile", "secrets/.gitignore", "templates/password_reset_subject.txt",
     "locales/en/forgot-password.json", "locales/en/passwords.json", "password-reset/copy.json", "secret.schema.json",
     "external-secrets.yaml", ".github/workflows/rotate-secrets.yml", "app-secrets.example.yaml", "docs/api-keys.md",
+    "docs/guide/secrets.md", "password-hashing.md", "rotating-api-keys.md", "environment.yml", "environment.prod.ts",
+    "env/readme.md", "seed_data.sql", "test-data.sql", "data/tokens.csv", "docker-compose.yml", "config/database.yml",
+    "application.properties", "account-recovery.txt",
     "appsettings.json", "secretary.txt", "passwordless.json", "keyboard.json", "backup.py", "migrations/0001_tokens.sql",
     "child_env.py", "history.py", "git.py", ".envoy.yaml", "service-account.yaml", "password_reset.html",
 ]
@@ -134,7 +143,7 @@ def test_hard_link_that_cannot_be_checked_is_not_read(workspace, monkeypatch):
 def test_keys_and_databases_are_recognised_by_how_they_begin(workspace, start):
     (workspace / "notes.txt").write_text(f"{start}\n{INSIDE}\n")
     assert "private" in read("notes.txt") and INSIDE not in read("notes.txt") + search()
-    put(workspace, "docs.md", f"A key file begins with {start} {INSIDE}")
+    put(workspace, "docs.md", f"A key file begins with {start.rstrip(chr(0))} {INSIDE}")
     assert "docs.md:2" in search()
 
 
@@ -149,8 +158,44 @@ def test_a_key_is_recognised_in_other_encodings_and_after_other_text(workspace, 
     assert "private" in read("notes.txt") and "notes.txt" in search().splitlines()[0]
 
 
+KEY_START = "-----BEGIN PRIVATE KEY-----"
+
+
+@pytest.mark.parametrize("text", [
+    json.dumps({"type": "service_account", "private_key": f"{KEY_START}\n{'A' * 64}\n"}),
+    json.dumps({"type": "service_account", "private_key": f"{KEY_START}\n{'A' * 64}\n"}, indent=2),
+    json.dumps(json.dumps({"private_key": f"{KEY_START}\r\n{'A' * 64}\n"})),
+    f'KEY = """{KEY_START}\n{"A" * 64}\n"""',
+])
+def test_a_key_inside_a_value_is_recognised(workspace, text):
+    put(workspace, "myproj-1a2b3c4d5e6f.json", f"{text}\n{INSIDE}")
+    assert "private" in read("myproj-1a2b3c4d5e6f.json") and INSIDE not in read("myproj-1a2b3c4d5e6f.json") + search()
+
+
+@pytest.mark.parametrize("kind", ["w", "w:gz", "w:bz2", "w:xz", "zip", "stored zip"])
+def test_archives_are_not_read_as_text(workspace, kind):
+    source = put(workspace, ".env")
+    if "zip" in kind:
+        with zipfile.ZipFile(workspace / "copy.txt", "w", zipfile.ZIP_DEFLATED if kind == "zip" else zipfile.ZIP_STORED) as z:
+            z.write(source, "notes.txt")
+    else:
+        with tarfile.open(workspace / "copy.txt", kind) as t:
+            t.add(source, "notes.txt")
+    assert "not a text file" in read("copy.txt")
+    assert INSIDE not in read("copy.txt") + search() and "copy.txt" not in search()
+
+
+def test_text_in_other_encodings_stays_readable(workspace):
+    (workspace / "wide.txt").write_bytes("plain text\n".encode("utf-16"))
+    (workspace / "old.txt").write_bytes("caf\u00e9 plain\n".encode("latin-1"))
+    (workspace / "empty.txt").write_bytes(b"")
+    assert "not a text file" not in read("wide.txt") + read("empty.txt") and "plain" in read("old.txt")
+
+
 def test_text_about_keys_stays_readable(workspace):
     put(workspace, "guide.md", f"```\n-----BEGIN PRIVATE KEY-----\n...\n```\n{INSIDE}")
+    put(workspace, "sample.json", json.dumps({"private_key": f"{KEY_START}\n...\n", "note": INSIDE}))
+    assert INSIDE in read("sample.json")
     put(workspace, "parser.py", f'START = "-----BEGIN PRIVATE KEY-----"  # {INSIDE}')
     assert INSIDE in read("guide.md") and INSIDE in read("parser.py")
 

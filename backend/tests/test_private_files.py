@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -47,6 +48,11 @@ PRIVATE = [
     "credentials copy.json", "client_secret_123.json", "service-account.json", "secrets.yaml", "secrets.prod.yaml",
     ".streamlit/secrets.toml", "main.tfstate", "main.tfstate.backup", "prod.tfvars", ".config/gh/hosts.yml",
     ".bash_history", ".git/config", ".GIT/config", ".git/logs/HEAD", "lib/.git/config", "mirror.git/config",
+    "prod-secrets.json", "app-secrets.yaml", "k8s-secret.yaml", "secrets/prod.yaml", ".secrets/x", ".yarnrc.yml",
+    "pip.conf", ".mcp.json", "appsettings.Production.json", "password.txt", "db_passwords.csv", "api_key.txt", "apiKey.json",
+    "env.local", "secrets.prod", "prod-secrets/app.toml", "credentials_old.json", "credentials.json.20240102", "auth/creds.yaml",
+    "token.json", "github-token", "tokens.txt", "accessTokens.json", "auth_tokens.json", ".vault-token", ".vault_pass",
+    "Secrets.plist", "private-key.json", "server.key.txt", "id_rsa.txt", "locales/.env", "my secret.txt", "dump.sql", "prod-backup.sql", "site.dump",
     "app.db", "app.db-wal", "data.sqlite3", "data.SQLITE", "cache.duckdb", "app.db.bak",
 ]
 ORDINARY = [
@@ -55,6 +61,12 @@ ORDINARY = [
     "env.d.ts", "vite-env.d.ts", "environment.ts", "credentials.py", "credentials.ts", "secrets.py", "secret_store.go",
     "credentials/index.ts", "secrets/readme.md", "keys.py", "key.ts", "token.ts", "tokens.json", "database.py", "db.py",
     "db.ts", "schema.sql", "id_rsa.pub", "id_rsa_parser.py", "certificates.md", "check_secrets.py", "locales/en/auth.json",
+    ".env.dist", "design-tokens.json", "tokens/colors.json", "design.tokens.json", "tokenizer.json", "tokenizer_config.json",
+    "special_tokens_map.json", "token_counts.json", "credential-provider/package.json", "credentials/package.json",
+    "secrets/__init__.py", "secrets/Makefile", "secrets/.gitignore", "templates/password_reset_subject.txt",
+    "locales/en/forgot-password.json", "locales/en/passwords.json", "password-reset/copy.json", "secret.schema.json",
+    "external-secrets.yaml", ".github/workflows/rotate-secrets.yml", "app-secrets.example.yaml", "docs/api-keys.md",
+    "appsettings.json", "secretary.txt", "passwordless.json", "keyboard.json", "backup.py", "migrations/0001_tokens.sql",
     "child_env.py", "history.py", "git.py", ".envoy.yaml", "service-account.yaml", "password_reset.html",
 ]
 
@@ -124,6 +136,54 @@ def test_keys_and_databases_are_recognised_by_how_they_begin(workspace, start):
     assert "private" in read("notes.txt") and INSIDE not in read("notes.txt") + search()
     put(workspace, "docs.md", f"A key file begins with {start} {INSIDE}")
     assert "docs.md:2" in search()
+
+
+@pytest.mark.parametrize("content", [
+    "\ufeff-----BEGIN PRIVATE KEY-----\n", "Bag Attributes\n  name: x\n-----BEGIN RSA PRIVATE KEY-----\nabcdefgh12345678\n",
+    "key: |\n  -----BEGIN EC PRIVATE KEY-----\n  abcdefgh12345678\n", "PuTTY-User-Key-File-3: ssh-ed25519\n",
+    "# created: today\nAGE-SECRET-KEY-1INVENTED\n",
+])
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "utf-16-be"])
+def test_a_key_is_recognised_in_other_encodings_and_after_other_text(workspace, content, encoding):
+    (workspace / "notes.txt").write_bytes(f"{content}{INSIDE}\n".encode(encoding))
+    assert "private" in read("notes.txt") and "notes.txt" in search().splitlines()[0]
+
+
+def test_text_about_keys_stays_readable(workspace):
+    put(workspace, "guide.md", f"```\n-----BEGIN PRIVATE KEY-----\n...\n```\n{INSIDE}")
+    put(workspace, "parser.py", f'START = "-----BEGIN PRIVATE KEY-----"  # {INSIDE}')
+    assert INSIDE in read("guide.md") and INSIDE in read("parser.py")
+
+
+@pytest.mark.parametrize("target", ["private", "outside"])
+@pytest.mark.parametrize("put_back", [True, False])
+def test_file_replaced_by_a_link_before_it_is_opened_is_not_read(workspace, tmp_path, monkeypatch, target, put_back):
+    plain = put(workspace, "plain.txt", "ordinary")
+    other = put(workspace, ".env") if target == "private" else put(tmp_path, "elsewhere.txt")
+    link(os.symlink, other, workspace / "probe")
+    (workspace / "probe").unlink()
+    real, swapped = Path.open, []
+
+    def swap_and_open(path, *args, **kwargs):
+        if path.name != "plain.txt" or swapped:
+            return real(path, *args, **kwargs)
+        swapped.append(plain.rename(workspace / "aside"))
+        plain.symlink_to(other)
+        handle = real(path, *args, **kwargs)
+        if put_back:
+            plain.unlink()
+            (workspace / "aside").rename(plain)
+        return handle
+
+    monkeypatch.setattr(Path, "open", swap_and_open)
+    assert INSIDE not in read("plain.txt") and swapped
+
+
+def test_a_name_in_other_letter_case_is_checked_as_it_is_stored(workspace):
+    put(workspace, "appSecrets.json")
+    if not (workspace / "appsecrets.json").exists():
+        pytest.skip("This disk tells upper and lower case apart")
+    assert "private" in read("appsecrets.json") and INSIDE not in read("appsecrets.json")
 
 
 def test_search_names_the_private_files_it_left_out(workspace):
@@ -231,16 +291,20 @@ def test_the_card_shows_the_limit_that_is_used(chat, model, workspace, monkeypat
     assert used == [expected]
 
 
-@pytest.mark.parametrize("shown,later,expected", [("45", "10", 45), ("45", None, 45), (None, "45", 30), (None, "5", 30)])
+@pytest.mark.parametrize("shown,later,expected", [("45", "10", 10), ("45", None, 30), (None, "45", 30), (None, "5", 5), ("10", "45", 10)])
 @pytest.mark.parametrize("decision", ["approve", "modify"])
-def test_a_later_change_of_the_setting_does_not_change_a_shown_request(
+def test_the_stricter_of_the_shown_and_the_current_limit_applies(
         chat, model, workspace, monkeypatch, used, shown, later, expected, decision):
     configure(monkeypatch, shown)
     model.script = [[call("c1", "run_terminal_command", command="echo hi")], "done"]
     card = chat.card()
     configure(monkeypatch, later)
-    chat.decide(card, decision, **({"modifiedParams": {"command": "echo changed"}} if decision == "modify" else {}))
+    response = chat.decide(card, decision, **({"modifiedParams": {"command": "echo changed"}} if decision == "modify" else {}))
     assert used == [expected]
+    [result] = pick(parse(response), "action_result")
+    assert result["status"] == "completed"
+    was_lowered = expected != int(shown or 30)
+    assert (f"time limit was {expected} seconds" in result["output"]) == was_lowered
 
 
 @pytest.mark.parametrize("limit,expected", [(5, [5]), (45, [45]), (46, []), (0, []), (True, []), ("20", []), (None, []), (1.5, [])])
@@ -252,8 +316,33 @@ def test_a_limit_changed_by_the_user_is_used_or_refused(chat, model, workspace, 
     assert result["status"] == ("completed" if expected else "failed")
 
 
-def test_a_request_from_before_the_limit_was_shown_gets_no_more_than_the_default(monkeypatch, used, workspace):
-    configure(monkeypatch, "50")
-    monkeypatch.setattr(tools, "interrupt", lambda payload: {"decision": "approve"})
-    tools.run_terminal_command.invoke({"command": "echo hi", "timeout": 40})
-    assert used == [30]
+@pytest.mark.parametrize("decision", ["approve", "modify"])
+@pytest.mark.parametrize("owner,asked,limit", [(None, None, 30), (None, 10, 10), ("5", None, 5), ("45", 40, 40)])
+def test_a_request_stored_without_its_limit_is_shown_again_with_it(
+        chat, model, workspace, monkeypatch, used, owner, asked, limit, decision):
+    configure(monkeypatch, owner)
+    args = {} if asked is None else {"timeout": asked}
+    model.script = [[call("c1", "run_terminal_command", command="echo hi", **args)], "done"]
+    real = tools.interrupt
+    with monkeypatch.context() as earlier:
+        earlier.setattr(tools, "interrupt", lambda payload: real(
+            {**{k: v for k, v in payload.items() if k != "shownFile"}, "parameters": {"command": "echo hi"}}))
+        old = chat.card()
+    changes = {"modifiedParams": {"command": "echo changed"}} if decision == "modify" else {}
+    [card] = pick(parse(chat.decide(old, decision, **changes)), "approval_required")
+    command = "echo changed" if changes else "echo hi"
+    assert used == [] and card["actionId"] != old["actionId"]
+    assert card["parameters"] == {"command": command, **({} if limit == 30 else {"timeout": limit})}
+    assert chat.pending()["parameters"] == card["parameters"]
+    [result] = pick(parse(chat.decide(card)), "action_result")
+    assert used == [limit] and result["status"] == "completed"
+
+
+def test_a_request_stored_without_its_limit_can_be_rejected_at_once(chat, model, workspace, monkeypatch, used):
+    model.script = [[call("c1", "run_terminal_command", command="echo hi")], "done"]
+    real = tools.interrupt
+    with monkeypatch.context() as earlier:
+        earlier.setattr(tools, "interrupt", lambda payload: real({k: v for k, v in payload.items() if k != "shownFile"}))
+        old = chat.card()
+    events = parse(chat.decide(old, "reject"))
+    assert pick(events, "action_result")[0]["status"] == "rejected" and not pick(events, "approval_required") and used == []

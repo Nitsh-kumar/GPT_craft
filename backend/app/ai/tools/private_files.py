@@ -4,34 +4,39 @@ The read tools run without approval, and what they return goes to the model. A d
 contain instructions aimed at the model, so files that normally hold secrets must not be
 within its reach unless the user decides so. This is the only place with that rule.
 
-Names decide, because a secret cannot be recognised reliably by its content. Source files
-that are merely about secrets, such as credentials.py, stay readable. A hard link from
-outside the workspace cannot be traced to its other name.
+Names decide, because most secrets cannot be recognised by their content. Three rules:
+known names (FILES), known places (PLACES), and data or text files that are named after
+secrets (_named_after_secrets). Source files about secrets, such as credentials.py, stay
+readable. A hard link from outside the workspace cannot be traced to its other name.
 """
 import os
 import re
+import sys
 import unicodedata
 from pathlib import Path
 from typing import BinaryIO, Iterator, Optional
 
-DATA = r"(json|ya?ml|toml|ini|cfg|conf|properties|xml|csv|txt)"
+DATA = (r"(jsonc?|json5|ya?ml|toml|ini|cfg|conf(ig)?|properties|plist|xcconfig|xml|[ct]sv|te?xt|lst|list|env|tfvars"
+        r"|pickle|pkl)")
+STAGE = r"(local|prod(uction)?|dev(elopment)?|stag(e|ing)|test(ing)?|qa|live)"
 
 # (what it is, names), compared with the whole file name in lower case.
 FILES = [(reason, re.compile(pattern)) for reason, pattern in (
-    ("environment settings", r"\.env(\d*|[._ -].*)|.*\.env|\.envrc(\..*)?|\.flaskenv|\.dev\.vars(\..*)?"),
+    ("environment settings", r"\.env(\d*|[._ -].*)|.*\.env|\.envrc(\..*)?|\.flaskenv|\.dev\.vars(\..*)?"
+                             rf"|env\.({STAGE}|txt)"),
     ("a private key or certificate",
      r".*\.(pem|key|p8|p12|pfx|pkcs12|p7b|p7c|der|crt|cer|jks|jceks|keystore|truststore|bks|ppk|kdbx?|keytab|ovpn"
      r"|gpg|pgp|mobileprovision|keychain(-db)?)|id_(rsa|dsa|ecdsa|ed25519)[\w-]*|ssh_host_\w+_key"),
     ("credentials",
-     rf"(.*[._-])?credentials?(\.[\w-]+)*\.{DATA}|(.*[._-])?credentials?|\.?secrets?((\.[\w-]+)*\.{DATA})?"
-     r"|[._]netrc|\.npmrc|\.pypirc|\.pgpass|pgpass\.conf|\.my\.cnf|\.mylogin\.cnf|\.htpasswd|\.dockercfg"
-     r"|\.dockerconfigjson|\.s3cfg|\.boto|\.terraformrc|terraform\.rc|credentials\.tfrc\.json|\.vault-token"
-     r"|\.vault[_-]pass(word)?(\.txt)?|(.*\.)?kubeconfig|rclone\.conf|local\.settings\.json|wp-config\.php"
-     r"|.*\.tfstate|.*\.tfvars(\.json)?|client_?secrets?([._-].*)?\.json|token\.(json|pickle)"
+     r"[._]netrc|\.npmrc|\.yarnrc(\.yml)?|\.pypirc|pip\.conf|\.pgpass|pgpass\.conf|\.my\.cnf|\.mylogin\.cnf"
+     r"|\.htpasswd|\.dockercfg|\.dockerconfigjson|\.s3cfg|\.boto|\.terraformrc|terraform\.rc|\.vault[_-]pass"
+     r"|(.*\.)?kubeconfig|rclone\.conf|local\.settings\.json|wp-config\.php|.*\.tfstate|.*\.tfvars(\.json)?"
+     rf"|appsettings\.{STAGE}\.json|\.?mcp(_servers)?\.json|\.claude\.json|\.curlrc|\.wgetrc|\.msmtprc|\.smbcredentials"
+     r"|\.databrickscfg|kaggle\.json|ngrok\.yml|key(store)?\.properties|cookies(\.txt)?|logins\.json"
      r"|(.*[._-])?service[_-]?account([_-]?keys?)?([._-].*)?\.json|.*firebase-adminsdk.*\.json"
-     r"|msal_token_cache\.\w+|accesstokens\.json|\..+_history"),
+     r"|msal_token_cache\.\w+|\..+_history"),
     ("a database",
-     r".*\.(db|db3|sqlite|sqlite3|sqlitedb|s3db|sl3|duckdb|mdb|accdb|mdf|ldf|rdb|realm|ibd|myd)"
+     r"(.*[._-])?(dump|backup)\.sql|.*\.dump|.*\.(db|db3|sqlite|sqlite3|sqlitedb|s3db|sl3|duckdb|mdb|accdb|mdf|ldf|rdb|realm|ibd|myd)"
      r"([.-](wal|shm|journal|migrate|lock))?"),
 )]
 
@@ -46,11 +51,35 @@ PLACES = [(reason, re.compile(pattern)) for reason, pattern in (
      r"|\.bundle/config$|\.(composer|codex)/auth\.json$)|^auth\.json$"),
 )]
 
-# The name says that it is a template: .env.example, example.env, credentials.sample.json.
+# Compared with the words of a name: "prod-secrets.json" and "prodSecrets.json" are "prod secrets".
+SECRET = (r"(client )?secrets?( keys?)?|credentials?|creds|passwords?|passwd|passphrases?|pass phrases?|privkey"
+          r"|(api|access|private|auth|signing|encryption|master) ?keys?"
+          r"|(api|access|auth|oauth|refresh|session|bearer|id) ?tokens?")
+SECRET_WORDS = re.compile(rf"\b({SECRET})\b")
+SECRET_FOLDER = re.compile(rf"({STAGE} |app )?({SECRET})( {STAGE})?")
+# Other files with tokens in their name are often about design or language models, for example
+# tokens.json and token_counts.json. Only a name that ends with the word counts here.
+TOKEN = re.compile(r"(.* )?token")
+TOKENS_AS_TEXT = re.compile(r"(.* )?tokens?")
+# These words say that the file is about secrets and does not hold them.
+ABOUT = re.compile(r"\b(reset|forgot(ten)?|changed?|recovery|policy|rules|strength|schema|external|sealed"
+                   r"|design|theme|colou?rs?)\b")
+ORDINARY_PLACES = re.compile(r"(^|/)(\.github|locales?|i18n|lang|translations|schemas?)/")
+PROJECT_FILES = re.compile(
+    r"(package(-lock)?|project|tsconfig.*|composer|deno|biome)\.jsonc?|(pyproject|cargo)\.toml|(chart|kustomization)\.yaml"
+    r"|cmakelists\.txt|requirements.*\.txt|(makefile|dockerfile|license|readme|codeowners)(\..*)?"
+    r"|\.(git(ignore|keep|attributes)|dockerignore|npmignore|editorconfig)")
+
+# The name says that it is a template: .env.example, example.env, credentials.sample.json. Also .env.dist,
+# which some frameworks commit as the list of settings to fill in.
 EXAMPLE = r"(example|sample|template|tmpl|tpl|dist)"
 TEMPLATE = re.compile(rf"(.*[._-])?{EXAMPLE}(\.(env|tfvars|{DATA}))?")
 
-KEY_OR_DATABASE = re.compile(rb"\s*-----BEGIN [A-Z0-9 ]*PRIVATE KEY|SQLite format 3\0")
+# A key at the start of the file, or on a line of its own that is followed by key data.
+KEY = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY|PuTTY-User-Key-File-)"
+                 rb"|(?s:.*?)\n[ \t]*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----[ \t\r]*\n[ \t]*([A-Za-z0-9+/=]{8}|[\w-]+: )"
+                 rb"|AGE-SECRET-KEY-1)")
+CHECKED_START = 16 * 1024
 
 MAX_ENTRIES = 50_000
 NOT_SCANNED = {"node_modules", ".venv", "venv", "__pycache__", "objects"}
@@ -75,11 +104,39 @@ def _names(name: str) -> Iterator[str]:
     """The name, and the names it was probably copied from: backups and editor files."""
     yield name
     yield name.partition(":")[0]  # Windows: a named stream of the file.
+    yield name.removesuffix(".txt")  # Added by editors and mail programs.
     if swap := re.fullmatch(r"\.(.+)\.sw[a-p]", name):
         yield swap[1]
     copied = r"([._ -](bak|backup|old|orig|save|copy|tmp)| copy \d+| \(\d+\)|\.\d+)"
     yield re.sub(rf"^\.?#|(~|#|{copied})+$", "", name)
     yield re.sub(rf"{copied}+(?=\.\w+$)", "", name)
+
+
+def _words(name: str) -> str:
+    """The words of a name, for example "api key json" for apiKey.json."""
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", unicodedata.normalize("NFKC", name))
+    return " ".join(re.findall(r"[^\W\d_]+", _plain(name)))
+
+
+def _named_after_secrets(parts: list[str], names: set[str]) -> bool:
+    """Whether a data or text file has a name, or is in a folder, that promises secrets."""
+    if ORDINARY_PLACES.search(_plain("/".join(parts))) or any(PROJECT_FILES.fullmatch(name) for name in names):
+        return False
+    endings = {name.lstrip(".").rpartition(".")[::2] for name in names}
+    # Without an ending, or with one that only says where it is used: "secrets", "secrets.prod".
+    bare = any(not stem or re.fullmatch(STAGE, ending) for stem, ending in endings)
+    if not bare and not any(re.fullmatch(DATA, ending) for _, ending in endings):
+        return False
+    if any(SECRET_FOLDER.fullmatch(_words(folder)) for folder in parts[:-1]):
+        return True
+    words = _words(parts[-1])
+    if ABOUT.search(words):
+        return False
+    if SECRET_WORDS.search(words):
+        return True
+    subject = re.sub(rf"( ({DATA}|{STAGE}|bak|old|backup|copy))+$", "", words)
+    is_text = bare or any(ending in ("txt", "text", "csv") for _, ending in endings)
+    return bool((TOKENS_AS_TEXT if is_text else TOKEN).fullmatch(subject))
 
 
 def _reason(relative: str, is_folder: bool) -> Optional[str]:
@@ -90,11 +147,14 @@ def _reason(relative: str, is_folder: bool) -> Optional[str]:
             return reason
     if is_folder:
         return None
-    for name in _names(parts[-1]):
+    names = set(_names(parts[-1]))
+    for name in names:
         for reason, pattern in FILES:
             may_be_template = reason in ("environment settings", "credentials")
             if pattern.fullmatch(name) and not (may_be_template and TEMPLATE.fullmatch(name)):
                 return reason
+    if not TEMPLATE.fullmatch(parts[-1]) and _named_after_secrets(relative.split("/"), names):
+        return "credentials"
     return None
 
 
@@ -121,6 +181,25 @@ def private_reason(path: Path, root: Path) -> Optional[str]:
     return None
 
 
+def _stored_name(handle: BinaryIO, path: Path) -> Path:
+    """The path as the disk has it. Only a Mac needs this: it opens Secrets.txt as secrets.txt,
+    and resolve() keeps the letters that were asked for. Windows resolves them."""
+    if sys.platform != "darwin":
+        return path
+    import fcntl
+    try:
+        return Path(os.fsdecode(fcntl.fcntl(handle, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0")))
+    except OSError:
+        return path
+
+
+def _holds_key_or_database(start: bytes) -> bool:
+    if start.startswith(b"SQLite format 3\0"):
+        return True
+    # Without zero bytes and byte order marks, UTF-16 reads like plain text.
+    return bool(KEY.match(re.sub(rb"^(\xef\xbb\xbf|\xff\xfe|\xfe\xff)+", b"", start.replace(b"\0", b""))))
+
+
 class ReadableFiles:
     """Opens files of the workspace for the model, and refuses private ones."""
 
@@ -130,15 +209,21 @@ class ReadableFiles:
         self._complete = True
 
     def open(self, path: Path) -> BinaryIO:
-        if reason := private_reason(path, self._root):
-            raise PrivateFile(reason)
-        handle = path.resolve().open("rb")
+        # Open first and check what was opened: a name can lead to another file a moment later.
+        handle = path.open("rb")
         try:
-            # Ask the open file, so that the answer is about what will be read.
             found = os.fstat(handle.fileno())
+            place = path.resolve()
+            if not place.is_relative_to(self._root) or not os.path.samestat(found, os.lstat(place)):
+                raise OSError("It was replaced while it was being opened")
+            below = place.relative_to(self._root).parts
+            stored = "/".join(_stored_name(handle, place).parts[-len(below):])
+            if reason := (_reason("/".join(below), False) or _reason(stored, False)
+                          or private_reason(path, self._root)):
+                raise PrivateFile(reason)
             if found.st_nlink > 1:
                 self._check_other_names((found.st_dev, found.st_ino))
-            if KEY_OR_DATABASE.match(handle.read(100)):
+            if _holds_key_or_database(handle.read(CHECKED_START)):
                 raise PrivateFile("a private key or a database")
             handle.seek(0)
         except BaseException:

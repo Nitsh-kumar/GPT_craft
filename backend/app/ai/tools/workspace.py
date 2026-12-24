@@ -542,20 +542,28 @@ def run_terminal_command(
     }
 
     resume_payload = _approval_decision(interrupt_payload)
+    if resume_payload["decision"] != "reject" and not resume_payload.get("shownFile"):
+        # A card stored by an earlier version did not show its limit. Ask again with a complete
+        # one. Do this always: the answers are matched to the questions by their order.
+        changed = resume_payload.get("modifiedParams") or {}
+        command = str(changed.get("command", command))
+        interrupt_payload["parameters"]["command"] = command
+        resume_payload = _approval_decision(interrupt_payload)
     decision = resume_payload["decision"]
     if decision == "reject":
         feedback = resume_payload.get("feedback") or "Action rejected by user"
         return f"Action rejected by user. Feedback: {feedback}"
 
     final_command = command
-    shown = resume_payload.get("shownFile")
-    # Cards from an earlier version showed no limit, so they get no more than the default.
-    timeout_seconds = shown["timeout"] if shown else min(limit, DEFAULT_COMMAND_TIMEOUT_SECONDS)
+    shown_limit = (resume_payload.get("shownFile") or {}).get("timeout", DEFAULT_COMMAND_TIMEOUT_SECONDS)
+    # The owner may have changed the setting since then. The stricter limit applies.
+    timeout_seconds = min(shown_limit, limit)
+    was_lowered = timeout_seconds < shown_limit
     if decision == "modify":
         modified_params = resume_payload.get("modifiedParams") or {}
         final_command = modified_params.get("command", final_command)
         if "timeout" in modified_params:
-            highest = max(timeout_seconds, _command_limit())
+            highest, was_lowered = _command_limit(), False
             timeout_seconds = modified_params["timeout"]
             if type(timeout_seconds) is not int or not 0 < timeout_seconds <= highest:
                 return f"Error: The time limit must be a whole number from 1 to {highest} seconds. Nothing was run."
@@ -623,6 +631,9 @@ def run_terminal_command(
             output_lines.append("Programs that were found still running in the background were ended.")
         elif done.left_running:
             output_lines[0] += f". {STILL_RUNNING}"
+    if was_lowered:
+        output_lines.append(f"The time limit was {timeout_seconds} seconds, not the {shown_limit} seconds shown, "
+                            "because the setting was lowered in the meantime.")
     stdout_clean = done.stdout.strip()
     stderr_clean = done.stderr.strip()
 

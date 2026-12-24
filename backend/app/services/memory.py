@@ -1,4 +1,15 @@
+"""Facts about the user: found with fixed rules, stored, ranked and added to later chats.
+
+Nothing is saved from a message that seems to contain a secret (see `_has_secret`). Fixed rules
+cannot catch every secret. Not caught:
+- a secret that is not called one and looks like ordinary words or a short number
+  ("remember that I use plumtree for the bank", "my locker opens with 4821")
+- a name for it that is badly misspelled, or in a language that is not listed
+- a secret named in another message ("my password is the word I gave you earlier")
+- anything that the user adds by hand: `add_memory` does not check
+"""
 import re
+import unicodedata
 from typing import List, Dict, Optional
 from sqlalchemy.orm import Session
 from app.db.crud_memory import MemoryCRUD
@@ -18,7 +29,197 @@ TECH_KEYWORDS = {
     "fastapi", "django", "flask", "docker", "kubernetes", "postgres", "sqlite",
     "sql", "tailwind", "css", "html", "api", "database", "git", "github", "aws",
     "frontend", "backend", "fullstack", "architecture", "microservice", "testing",
+    "apis", "databases", "frontends", "backends", "microservices",
+    "postgresql", "mysql", "graphql", "reactjs", "nodejs",
 }
+
+# --- What becomes a memory -------------------------------------------------
+# A missed fact costs less than a wrong one. Every rule starts at the beginning of a
+# sentence, so "she told me to remember ..." and "how do I remember ..." never match.
+
+LONGEST_PARAGRAPH = 800  # Longer paragraphs are most likely pasted.
+
+
+def _rule(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern, re.IGNORECASE)
+
+
+CODE_BLOCK = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
+BLANK_LINE = re.compile(r"\n[ \t]*\n")
+SENTENCE = re.compile(r"(?P<body>[^\n]+?)(?P<end>[.!?]+(?=\s|$)|$)", re.MULTILINE)
+QUOTE = re.compile(r"\"[^\"]*(?:\"|\Z)|(?<!\w)'[^\n]+?'(?!\w)")
+QUOTE_MARK = "\0"
+
+# Words that may come before a statement or a request: "Hi, ...", "Also, ...".
+LEAD = (r"(?:(?:hi|hey|hello|thanks|thank you|ok|okay|also|and|so|oh|well|actually|btw|by the way|fyi|"
+        r"cool|great|for future reference|from now on)\b[\s,-]*){0,3}")
+ASK = r"(?:(?:please|pls|plz|kindly|just|always)\s+){0,2}"
+POLITE_QUESTION = r"(?:can|could|would)\s+(?:you|u)\s+"
+REMEMBER = (r"(?:rem[em]{0,4}ber|(?:keep|bear)\s+in\s+mind|make\s+a\s+note|note(?=\s+that\s+(?:i|my|we|our)\b)|"
+            r"(?:don'?t|do\s+not)\s+forget)")
+REQUEST = _rule(rf"{LEAD}(?P<question>{ASK}{POLITE_QUESTION})?(?:i(?:'d|\s+would)\s+like\s+(?:you|u)\s+to\s+)?{ASK}"
+                rf"{REMEMBER}(?:\s*,)?\s*(?P<that>(?:this\s*)?:\s*(?:that\s+)?|that\s+)?(?P<fact>.+)")
+
+# What the user may ask to have remembered. After "that", most openings can only start a
+# statement. "that restaurant we liked" and "my name" are no statements: they have no verb.
+VERB = (r"\b(?:is|are|was|were|am|has|have|had|can|can't|will|won't|must|should|do|does|don't|doesn't|"
+        r"isn't|aren't|needs?|uses?|runs?|works?|lives?|starts?|ends?|likes?|loves?|prefers?|returns?|means?)\b")
+ABOUT_USER = _rule(rf"(?:i|we|i'?m|we're|i'?ve|we've|i'd|i'll)\s|(?:my|our)\s.*{VERB}")
+CLAUSE = _rule(r"(?:my|our|the|a|an|all|every|there|he|she|it|they|you|his|her|their|your)\s+\S+\s+\S"
+               rf"|(?-i:[A-Z]).*{VERB}|\w+\s+(?:is|are|has|have|can|must|should|needs?)\s")
+
+ROLE = (r"(?:developer|engineer|programmer|designer|architect|scientist|researcher|analyst|manager|teacher|"
+        r"professor|lecturer|tutor|student|beginner|nurse|doctor|surgeon|paramedic|lawyer|accountant|"
+        r"consultant|contractor|freelancer|founder|writer|author|editor|translator|photographer|musician|"
+        r"painter|chef|baker|farmer|driver|pilot|plumber|carpenter|parent|mother|father|carer|owner|"
+        r"\w{2,}ist|\w{3,}ian)(?![\w'])")
+VAGUE = r"(?:bit|little|lot|huge|big|total|mess|disaster|nightmare|failure|joke|few|week|month|day)\b"
+TECH = "|".join(sorted(TECH_KEYWORDS))
+
+STATEMENTS: List[tuple[re.Pattern[str], MemoryCategory]] = [
+    (_rule(rf"{LEAD}(?P<fact>{pattern}.*)"), category)
+    for pattern, category in [
+        (r"i\s+(?:(?:really|generally|usually|always|much)\s+)?prefer\s+"
+         r"(?!(?:not|this|that|these|those|it|your|option|if|the\s+(?:first|second|third|last|latter|former|other))\b)\w",
+         "preference"),
+        (rf"my\s+(?:tech\s+)?stack\s+is\s+(?:(?:mostly|mainly|currently|a|the)\s+)*(?:(?:{TECH})\b|(?-i:[A-Z]))",
+         "tech_stack"),
+        # Not "I'm a ...": in practice that is too often a role, a quote or a text to improve.
+        (rf"i\s+am\s+an?\s+(?!{VAGUE})(?:[\w-]+\s+){{0,3}}?{ROLE}", "tech_stack"),
+        (r"i\s+work\s+as\s+an?\s+\w", "tech_stack"),
+        (rf"my\s+project(?:'s)?\s+(?:name\s+is|is\s+(?:called|named|an?\s+(?!{VAGUE})))\s*\w", "project"),
+        (rf"(?:i\s+am|i'm)\s+building\s+(?:an?|my|our)\s+(?!{VAGUE})\w", "project"),
+        (r"i\s+build\s+(?:[\w-]+\s+){0,3}(?:apps|websites|sites|games|tools|software|robots|services|systems|products)\b",
+         "project"),
+    ]
+]
+
+# "... and tell me about X" is the next request, not part of the fact.
+NEXT_REQUEST = _rule(r",?\s+(?:and|then|so)\s+(?:please\s+|then\s+|now\s+)?"
+                     r"(?:tell\s+me|show\s+me|give\s+me|help\s+me|explain|can\s+you|could\s+you|what|how)\b.*"
+                     r"|,?\s+(?:please|thanks|thank\s+you|ok|okay)$")
+
+ROLE_PLAY = _rule(r"you(?:'re|\s+are)\s+(?:an?|the)\b")
+CONDITION = _rule(r"\b(?:if|unless|whether|suppose|assuming)\b")
+REPORTED = _rule(r"\b(?:told|said|says|asked|mentioned|wrote|writes)\b")
+TITLE = _rule(r"\b(?:song|lyrics|album|movie|film|book|novel|poem|episode)\b")
+MOMENTARY = _rule(r"\b(?:today|tonight|right\s+now|for\s+now|this\s+time|in\s+this\s+case|fails?|failing|broken|"
+                  r"crash(?:es|ing)?|errors?|stuck|in\s+(?:this|the|my)\s+(?:story|game|scenario|novel|dream))\b")
+
+# "don't remember this", "please don't save that", but not "I don't remember the syntax".
+OPT_OUT = _rule(r"(?:^|[.!?,;:\n]|\b(?:please|but|and|just|so)\b)\s*(?:(?:don't|do\s+not|never|no\s+need\s+to)\s+"
+                r"(?:\w+\s+)?(?:remember|save|store|memori[sz]e|record)|forget\s+(?:this|that|what\s+i))\b")
+
+# In a message like this, statements are text to work on or a role to play.
+OTHER_VOICE = _rule(r"\b(?:translate|proofread|rewrite|rephrase|reword|paraphrase|summari[sz]e|polish|shorten|"
+                    r"grammar|spelling|pretend|imagine|role-?play|act\s+as|suppose|let's\s+say|"
+                    r"how\s+(?:do|would|can|could|should)\s+(?:i|you|we)\s+(?:say|write|phrase|word|put)|"
+                    r"(?:improve|correct|edit|check|review)\s+(?:this|my)|sounds?\s+(?:\w+\s+)?(?:natural|good|better|ok|okay|right|professional))\b"
+                    r"|^\s*dear\s")
+
+# Names of secrets. Long ones may contain typing errors, short ones must match exactly.
+SECRET_NAMES_WITH_TYPOS = (
+    "password", "passphrase", "passcode", "credential", "credentials", "secret",
+    "passwort", "kennwort", "contrasena", "wachtwoord", "losenord", "adgangskode",
+)
+SECRET_NAMES = {
+    "pass", "passes", "passwd", "pwd", "pswd", "psw", "pw", "pin", "pins", "otp", "totp", "mfa", "cvv", "cvc", "ssn",
+    "iban", "login", "logins", "logon", "token", "tokens", "key", "keys", "apikey", "combination", "combo", "seed", "webhook",
+    "passe", "clave", "senha", "parola", "haslo", "heslo", "sifre", "salasana", "passord", "kodeord",
+    "geheimnis", "schlussel", "пароль",
+}
+SECRET_NAMES_WITHOUT_SPACES = ("密码", "密碼", "パスワード", "비밀번호", "पासवर्ड")
+LOOKALIKES = str.maketrans("@$013", "asoie")  # "p@ssw0rd"
+SECRET_SHAPE = _rule(
+    # A number that belongs to a person, or a code with a number
+    r"\b(?:social\s+security|(?:card|account|routing)\s+number|(?:seed|recovery)\s+(?:phrase|words))\b"
+    r"|\bcode\b[^.!?\n]{0,40}\d{3,}|\b(?:door|gate|alarm|entry|access|security|verification|recovery|safe)\s+code\b"
+    r"|\b(?:12|24|twelve|twenty-?\s?four)\s+words\b|(?:\bis|'s|[:=])\s*\d{4,8}\b"
+    # A URL with a password or a long part, a long number, a word with digits at the end
+    r"|://[^\s/:]{0,100}:[^\s/@]{1,100}@|://[^\s]{1,200}[/=]\w{16}|(?:\d[ -]?){12,}|(?<![a-z])[a-z]{5,40}\d{2,}"
+    # Letters with digits and symbols, a long word with digits, a very long word, a word in mIxEd case
+    r"|(?<!\S)(?=\S{0,99}[a-z])(?=\S{0,99}\d)(?:(?=\S{0,99}[!@#$%^&*])\S{8}|\S{16})"
+    r"|(?<!\w)[\w+=]{20}|(?-i:(?<![A-Za-z])(?=[A-Za-z]{12})[A-Z]{0,40}(?:[a-z]{1,40}[A-Z]{1,40}){3})")
+
+
+def _typing_errors(word: str, name: str) -> int:
+    """How many letters must be added, removed, replaced or swapped to get from one to the other."""
+    before: List[int] = []
+    row = list(range(len(name) + 1))
+    for i, letter in enumerate(word, 1):
+        before, last, row = row, before, [i]
+        for j, wanted in enumerate(name, 1):
+            cost = min(before[j] + 1, row[j - 1] + 1, before[j - 1] + (letter != wanted))
+            if i > 1 and j > 1 and letter == name[j - 2] and word[i - 2] == wanted:
+                cost = min(cost, last[j - 2] + 1)
+            row.append(cost)
+    return row[-1]
+
+
+def _names_secret(word: str) -> bool:
+    if word in SECRET_NAMES or "passw" in word:
+        return True
+    return any(
+        word[0] == name[0] and abs(len(word) - len(name)) <= allowed and _typing_errors(word, name) <= allowed
+        for name in SECRET_NAMES_WITH_TYPOS
+        for allowed in [1 if len(name) < 8 else 2]
+    )
+
+
+def _has_secret(message: str) -> bool:
+    """Whether the message names a secret or contains something that looks like one, anywhere."""
+    if SECRET_SHAPE.search(message) or any(name in message for name in SECRET_NAMES_WITHOUT_SPACES):
+        return True
+    # "wifi_password", "dbPassword" and "contraseña" become plain separate words.
+    plain = "".join(c for c in unicodedata.normalize("NFKD", message) if not unicodedata.combining(c))
+    plain = plain.translate(LOOKALIKES)
+    spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", plain)
+    words = set(re.findall(r"[^\W\d_]+", f"{plain} {spaced}".lower()))
+    return any(_names_secret(word) for word in words)
+
+
+def mentions_technology(text: str) -> bool:
+    """Whole words only: "capital" does not mention "api"."""
+    return not TECH_KEYWORDS.isdisjoint(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _own_words(text: str) -> str:
+    """The part of a message that the user most likely wrote about themselves."""
+    text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    text = CODE_BLOCK.sub("\n\n", text).strip()
+    first, *others = BLANK_LINE.split(text, maxsplit=2)
+    if others and len(first.split(maxsplit=3)) <= 3:  # Only a greeting.
+        first = f"{first}\n{others[0]}"
+    if len(first) > LONGEST_PARAGRAPH:
+        return ""
+
+    def hide(quote: re.Match[str]) -> str:
+        # A quoted name may be part of a fact. A quoted sentence is somebody's words.
+        inside = quote.group()[1:-1]
+        return QUOTE_MARK if len(inside.split()) > 4 or re.search(r"[.!?]", inside) else quote.group()
+
+    return QUOTE.sub(hide, first)
+
+
+def _find_fact(sentence: str, is_question: bool, own_voice: bool) -> Optional[tuple[str, MemoryCategory]]:
+    request = REQUEST.match(sentence)
+    if request:
+        fact = request["fact"]
+        # "Remember that trip?" asks. "Could you remember that ...?" is a request.
+        if is_question and not request["question"]:
+            return None
+        if not (ABOUT_USER.match(fact) or (request["that"] and CLAUSE.match(fact))):
+            return None
+        if not request["that"] and TITLE.search(fact):
+            return None
+        return fact, "tech_stack" if mentions_technology(fact) else "preference"
+    if is_question or not own_voice or MOMENTARY.search(sentence):
+        return None
+    for pattern, category in STATEMENTS:
+        statement = pattern.match(sentence)
+        if statement:
+            return statement["fact"], category
+    return None
 
 
 class MemoryService:
@@ -95,7 +296,7 @@ class MemoryService:
             return []
 
         query_tokens = MemoryService._tokenize(query_text)
-        has_tech_query = bool(query_tokens & TECH_KEYWORDS)
+        has_tech_query = mentions_technology(query_text)
 
         scored_memories = []
         for idx, mem in enumerate(all_memories):
@@ -119,54 +320,33 @@ class MemoryService:
     @staticmethod
     def extract_memories_from_text(text: str) -> List[Dict[str, str]]:
         """
-        Heuristic pattern extractor detecting explicit 'remember that' commands
-        and strong declarative preference statements in user chat messages.
-        Stops at sentence boundaries to avoid capturing follow-up questions.
+        Facts the user clearly states or asks to have remembered, at most one per sentence.
+        Leaves out questions, other people's words, conditions and anything like a secret.
         """
         extracted: List[Dict[str, str]] = []
-        normalized = text.strip()
+        words = _own_words(text)
+        if OPT_OUT.search(words):
+            return extracted
 
-        explicit_patterns: List[tuple[str, MemoryCategory]] = [
-            (r"(?:please\s+)?remember\s+(?:that\s+)?([^.!?\n]+)", "preference"),
-            (r"keep\s+in\s+mind\s+(?:that\s+)?([^.!?\n]+)", "preference"),
-            (r"note\s+that\s+([^.!?\n]+)", "preference"),
-            (r"don't\s+forget\s+(?:that\s+)?([^.!?\n]+)", "preference"),
-        ]
+        own_voice = not OTHER_VOICE.search(text)
+        for match in SENTENCE.finditer(words):
+            sentence = match["body"].strip()
+            # "My stack is:" is only half a statement.
+            found = None if sentence.endswith(":") else _find_fact(sentence, "?" in match["end"], own_voice)
+            if not found and (":" in sentence or OTHER_VOICE.search(sentence)):
+                break  # What follows is most likely pasted or invented.
+            if not found:
+                continue
 
-        for pattern, default_cat in explicit_patterns:
-            matches = re.finditer(pattern, normalized, re.IGNORECASE)
-            for match in matches:
-                fact = match.group(1).strip().rstrip(".!?,")
-                if len(fact) >= 5:
-                    cat: MemoryCategory = (
-                        "tech_stack"
-                        if any(k in fact.lower() for k in TECH_KEYWORDS)
-                        else default_cat
-                    )
-                    if not any(
-                        fact.lower() in e["content"].lower() or e["content"].lower() in fact.lower()
-                        for e in extracted
-                    ):
-                        extracted.append({"content": fact, "category": cat})
+            fact, category = found
+            fact = NEXT_REQUEST.sub("", fact).strip(" ,;:")
+            if QUOTE_MARK in fact or CONDITION.search(fact) or ROLE_PLAY.match(fact) or REPORTED.search(fact) or len(fact) < 5:
+                continue
+            if not any(fact.lower() in item["content"].lower() for item in extracted):
+                extracted.append({"content": fact, "category": category})
 
-        declarative_patterns: List[tuple[str, MemoryCategory]] = [
-            (r"\b(i\s+prefer\s+[^.!?\n]+)", "preference"),
-            (r"\b(my\s+(?:tech\s+)?stack\s+is\s+[^.!?\n]+)", "tech_stack"),
-            (r"\b(i\s+(?:am|work\s+as)\s+(?:a|an)\s+[^.!?\n]+)", "tech_stack"),
-            (r"\b(my\s+project\s+(?:name\s+)?is\s+[^.!?\n]+)", "project"),
-            (r"\b(i\s+(?:am\s+building|build)\s+[^.!?\n]+)", "project"),
-        ]
-
-        for pattern, cat in declarative_patterns:
-            matches = re.finditer(pattern, normalized, re.IGNORECASE)
-            for match in matches:
-                fact = match.group(1).strip().rstrip(".!?,")
-                if len(fact) >= 8 and not any(
-                    fact.lower() in e["content"].lower() or e["content"].lower() in fact.lower()
-                    for e in extracted
-                ):
-                    extracted.append({"content": fact, "category": cat})
-
+        if extracted and _has_secret(text):
+            return []
         return extracted
 
     @staticmethod

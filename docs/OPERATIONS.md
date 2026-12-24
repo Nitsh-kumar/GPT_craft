@@ -65,7 +65,7 @@ The hosted version is a FastAPI/Uvicorn backend, PostgreSQL 16+ with Row-Level S
   - `FRONTEND_URL`: Allowed frontend origin for CORS and OAuth redirects.
   - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_JWT_SECRET`: Optional Supabase Auth JWKS/JWT verification settings (`backend/app/core/security.py`).
   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`: Optional Google OAuth settings (`backend/app/api/routes/google_oauth.py`).
-  - Accounting and timeout defaults: `MAX_OUTPUT_TOKENS=1024` (`1..4096`), `GENERATION_TIMEOUT_SECONDS=60` (`1..90`), `CHAT_BURST_LIMIT=10` (`1..100`).
+  - Accounting and timeout defaults: `MAX_OUTPUT_TOKENS=1024` (`1..4096`), `GENERATION_TIMEOUT_SECONDS=60` (`1..90`), `CHAT_BURST_LIMIT=10` (`1..100`). `GPTCRAFT_COMMAND_TIMEOUT=30` limits each approved command, at most `GENERATION_TIMEOUT_SECONDS`.
 - **Frontend ([`frontend/.env.example`](../frontend/.env.example))**:
   - Leave `VITE_API_BASE_URL` unset for same-origin reverse-proxy deployments, or set it to the backend origin when hosted separately.
   - Only public `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` may be exposed in Vite builds; never expose service-role keys or `GROQ_API_KEY`.
@@ -73,7 +73,7 @@ The hosted version is a FastAPI/Uvicorn backend, PostgreSQL 16+ with Row-Level S
 ### Safety gates on shared servers
 
 - **Host workspace tools are dev / single-operator gated**: Built-in tools in [`backend/app/ai/tools/workspace.py`](../backend/app/ai/tools/workspace.py) operate directly on the host filesystem/workspace root (`GPTCRAFT_WORKSPACE_ROOT`). Do **not** enable them on a shared server. No per-user sandbox exists or is planned.
-- **Host `stdio` MCP servers are dev / single-operator gated**: [`MCPManager`](../backend/app/ai/mcp/manager.py) spawns local subprocesses for `stdio` entries in [`backend/mcp_servers.json`](../backend/mcp_servers.json). Keep them disabled on a shared server; `MCPManager` also automatically refuses to spawn the development mock server (`app.ai.mcp.mock_server`) when `GPTCRAFT_ENV`, `APP_ENV`, `ENVIRONMENT`, or `ENV` is `prod` or `production`.
+- **Host `stdio` MCP servers are dev / single-operator gated**: [`MCPManager`](../backend/app/ai/mcp/manager.py) spawns local subprocesses for `stdio` entries in [`backend/mcp_servers.json`](../backend/mcp_servers.json). The file comes from `MCP_SERVERS_CONFIG_PATH` or the installed backend, never from the workspace; a missing chosen file is an error. A server receives basic system variables and its own `env` block. It starts in an empty temporary folder that is deleted afterwards, unless `cwd` is set. This is not a sandbox: a server runs as your user and can open any file whose path it knows, including the backend's `.env`. Keep them disabled on a shared server; `MCPManager` also automatically refuses to spawn the development mock server (`app.ai.mcp.mock_server`) when `GPTCRAFT_ENV`, `APP_ENV`, `ENVIRONMENT`, or `ENV` is `prod` or `production`.
 
 ## Migration before deployment
 

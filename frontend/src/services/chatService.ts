@@ -126,6 +126,7 @@ export const chatService = {
     return readAgentStream(response.body, {
       onChunk,
       onEvent,
+      onStart,
       initialConversationId: conversationId || '',
     });
   },

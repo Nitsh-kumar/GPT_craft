@@ -1,67 +1,66 @@
 # Project status
 
-Updated: 14 November 2026
+Updated: 24 December 2026
 
-GPTCraft is transitioning from a conversational AI workbench into an **operator-hosted multi-tenant Personal Agent SaaS** (inspired by Hark Pro: isolated per-user execution, live action visibility, Human-in-the-Loop approval before sensitive actions, persistent cross-session memory, integrations, encrypted credential vault, and `free` / `super` / `hyper` SaaS tiers). Legacy `CraftMode` names (`standard`, `architect`, `code`, `brainstorm`, `agent`) and `/chat` endpoints remain v1 compatibility identifiers. Primary deployment targets **cloud-agnostic self-hosted ASGI + PostgreSQL (with RLS) + built Vite SPA**, with optional Vercel and Cloudflare PaaS adapters documented in [OPERATIONS.md](OPERATIONS.md#appendix-optional-paas-adapters).
+GPTCraft is becoming an app that people install on a Mac or Windows PC ([ADR 0005](adr/0005-installed-app-instead-of-hosted-service.md)). **There is no app to install yet.** This repository holds the web version, and the desktop app will reuse its code.
 
----
+| State | Meaning |
+|---|---|
+| Works today | In this repository, with tests |
+| Being built or tested | Work has started. Nothing in this list can be used yet |
+| Planned | Decided, not started |
 
-## Shipped (v1)
+## Works today: the web version
 
-### Core Platform & Reliability (PR #28)
+**Chat**
+- Replies appear as they are written and can be stopped. A reply that breaks off is marked as interrupted, also when the provider closes the connection without an error but never says that the reply is complete. The text of an interrupted reply is not saved. An answer that was cut, for example at its maximum length, is saved with a note that says why. Actions in a reply that was cut are never run or offered for approval.
+- Each message reaches the model once and in order. The model always gets the message it is answering, then the newest messages and steps that fit: 10 messages in total and about 6,000 estimated tokens besides that message. Only a newest step with many tool calls can hold more messages. Long results are shortened, and the model is told when something was left out.
+- Conversations are saved, can be continued and deleted. Deleting one also deletes its saved agent state and approvals.
+- Two models through Groq, GPT-OSS 20B and 120B. A provider error is shown as an error, never as an invented reply.
+- Custom instructions and remembered facts, stored in the database and matched with fixed rules.
 
-- Monorepo backend (`backend/`, FastAPI + LangGraph + SQLAlchemy) and frontend (`frontend/`, React 19 + TypeScript + Vite 6 + Tailwind CSS v4), plus optional Vercel (`vercel.json`, `frontend/vercel.json`, `api/index.py`) and Cloudflare (`gpt-craft-backend`) deployment adapters.
-- Email/password authentication and Google OAuth / Supabase JWT verification (`backend/app/core/security.py`, `backend/app/api/routes/auth.py`, `backend/app/api/routes/google_oauth.py`); live production provider credentials require an operator smoke test.
-- Persistent owned Conversations with deletion and `GenerationDetails` (`model_used`, `mode_used`) persisted per assistant message.
-- Incremental model-to-browser SSE streaming, explicit terminal events, and interrupted UI states (`backend/app/api/streaming.py`, `frontend/src/services/stream.ts`).
-- Explicit disconnect cancellation (`CancellableStreamingResponse` + `AbortController`) and bounded generation timeout (`generation_timeout_seconds`, default `60`, max `90` in `backend/app/core/config.py`).
-- Database-backed UTC token reservations, daily request admission, fixed-minute burst limits, `409` duplicate `request_id` rejection, and idempotent settlement (`DailyQuota`, `QuotaReservation` in `backend/app/db/crud_token.py`).
-- Canonical `free`, `super`, and `hyper` plan hierarchy (`docs/adr/0001-canonical-plan-hierarchy.md`); public plan upgrades (`POST /auth/plan`) disabled (`403`) pending verified billing.
-- Canonical Groq model IDs (`openai/gpt-oss-20b`, `openai/gpt-oss-120b`) with documented legacy aliases (`backend/app/ai/llm.py`); no canned fallback text in production flows.
-- Offline test suite, SHA-256 hashed Python lockfiles (`backend/requirements.lock` and dev lockfile), explicit pre-deploy migration (`python -m app.db.migrate`), and GitHub Actions verification workflow (`.github/workflows/verify.yml`).
-- SQL + regex heuristic user personalization and memory (`UserPreferences`, `UserMemory` in `backend/app/services/memory.py`) with `/memory/preferences`, `/memory`, and `/memory/{memory_id}` endpoints (`backend/app/api/routes/memory.py`) and React 19 `PersonalizationModal`. (Mem0 is used **only** for the `.agents/` developer harness, not runtime user memory.)
+**Agent Studio** (the `agent` mode)
+- Tools to read, list and search files, to edit a file and to run a command, for one folder. The folder limit covers the file tools. A command gets only a path check, not a sandbox, so its approval matters most.
+- Edits and commands wait for approval. An approved action runs once. An edit is refused if the file changed after it was shown.
+- Stop ends a running command and the programs it started, as far as they can be found (see the known problems). The screen then says whether the action was stopped, had already finished, or has an unknown result. The outcome is saved, shown again after a reload and told to the model. This also holds for a lost connection and for the time limit. It is tested on a Mac and on Linux. The Windows part has only been tested with stand-ins for the Windows functions.
+- MCP servers over `stdio` and `sse`. Their tools need approval unless configured otherwise.
+- The built-in tools and local `stdio` MCP servers are **off by default**. `GPTCRAFT_SINGLE_OPERATOR=true` turns them on, for a trusted person on their own computer only.
 
-### Agent Studio Workbench & Durable Execution (Epic #11 / PR #29)
+**Data and accounts**
+- The backend runs on SQLite or PostgreSQL. One command creates or upgrades either.
+- Accounts with email and password or Google, and daily quotas for the `free`, `super` and `hyper` plans. Public plan changes are disabled, because there is no billing.
 
-Implemented on `staging` against [`docs/specs/personal_agent_platform_spec.md`](specs/personal_agent_platform_spec.md), [`docs/adr/0002-personal-agent-execution-boundaries.md`](adr/0002-personal-agent-execution-boundaries.md), and [`docs/adr/0003-hitl-interruption-and-approval-protocol.md`](adr/0003-hitl-interruption-and-approval-protocol.md), as reconciled by their Implementation Status / Amendment notes:
+**Development**
+- One check command, `scripts/verify.py`, runs on Mac, Windows and Linux and in CI.
+- `scripts/dev_podman.py` builds and starts the web app, backend and database in containers.
 
-- **Ticket 1 (#12)**: Agent Studio mode switcher (`mode == "agent"`) and typed SSE envelope transport (`thought`, `action_call`, `approval_required`, `action_result`, `token`, `done`, `error`).
-- **Ticket 2 (#13)**: Cyclical LangGraph ReAct loop (`backend/app/ai/graph/agent.py`) and Tier 1 read-only workspace tools (`read_workspace_file`, `list_workspace_directory`, `search_workspace_symbols`, 4,000-character output truncation in `backend/app/ai/tools/workspace.py`).
-- **Ticket 3 (#14)**: Human-In-The-Loop (HITL) interruption and Approval Cards — LangGraph `interrupt()`, Tier 2 `edit_workspace_file`, `POST /chat/approval` resumption (`approve`, `modify`, `reject`), `GET /chat/{conversation_id}/approval` recovery, and `AgentApproval` (`agent_approvals`) persistence.
-- **Ticket 4 (#15)**: Tier 2 terminal execution guardrails (`run_terminal_command` in `backend/app/ai/tools/workspace.py`) with path jailing to workspace root, 30-second default timeout, and non-interactive `stdin` rejection.
-- **Ticket 5 (#16)**: MCP client manager (`backend/app/ai/mcp/manager.py`, `backend/app/ai/mcp/adapter.py`) supporting `stdio` and `sse` transports, dynamic JSON Schema-to-`StructuredTool` translation (defaulting to Tier 2 HITL gating), and offline mock server tests (`backend/tests/test_mcp.py`).
-- **Ticket 6 (#17)**: Action telemetry drawer (`TelemetryDrawer`), line-numbered diff and command inspection in `ApprovalCard`, frontend parser/reducer/telemetry unit tests, and Playwright browser contract tests (`frontend/e2e/app.spec.ts`).
-- **Pre-`main` Database Hardening**:
-  - Custom SQLAlchemy ORM `SQLAlchemyCheckpointSaver` (`agent_checkpoints`, `agent_checkpoint_blobs`, `agent_checkpoint_writes` in `backend/app/ai/graph/checkpointer.py`) replacing in-memory `MemorySaver()`.
-  - PostgreSQL Row-Level Security (RLS) enabled across all 15 internal tables via `backend/app/db/migrate.py` (`rls_enable_statements`).
+### Known problems
 
----
+- The page stays blank if `VITE_SUPABASE_URL` is empty or not a valid address.
+- The sign-in and sign-up forms work only with a Supabase project. For development, `scripts/dev_podman.py open` signs in without one.
+- On a Mac and on Linux, a program that a command starts separately can go on running after Stop, after the time limit and after the command has finished. The app cannot always see it. After a stop it says that this is possible, and if it does see such a program it shows the result as unknown. This stays a limit until commands run in a sandbox.
+- Stop cannot take back a request that an MCP server already received. The result is unknown until the server answers.
+- After a reload, actions that needed no approval, such as reading a file, are missing from the conversation ([#37](https://github.com/Nitsh-kumar/GPT_craft/issues/37)).
+- An approved action has been seen twice on the screen, once as still running ([#40](https://github.com/Nitsh-kumar/GPT_craft/issues/40)).
+- Opening another conversation stops the reply that is being written ([#41](https://github.com/Nitsh-kumar/GPT_craft/issues/41)).
+- The hosted version is not ready for many untrusted users. The application connects as the database owner, which row-level security does not restrict. See the [readiness review](PRODUCTION_READINESS_2026-12-18.md).
 
-## Known v1 Boundaries & Multi-Tenant Gates
+## Being built or tested
 
-- **Host Workspace Tools & `stdio` MCP Are Dev / Single-Operator Gated Only**: `backend/app/ai/tools/workspace.py` operates directly against the host repository root, and `StdioMCPClient` in `backend/app/ai/mcp/manager.py` spawns host subprocesses. Do **not** enable host workspace tools or host `stdio` MCP servers for untrusted multi-tenant production users until per-user isolated sandboxes exist.
-- **Built-In Tool Scope**: Only Tier 1 and Tier 2 workspace tools exist in `backend/app/ai/tools/workspace.py` today. No built-in Tier 3 tools and no built-in web research tool exist yet (external tools can be wired through MCP).
-- **Runtime Memory Implementation**: User memory uses SQL storage + regex keyword/overlap heuristics (`backend/app/services/memory.py`), not vector/semantic Mem0 retrieval.
-- **Public Plan Mutation Disabled**: `POST /auth/plan` returns `403` pending verified billing integration.
+- **App window with the Python agent inside:** a throwaway test passed on a Mac and on GitHub's Windows machine ([results](adr/0006-tauri-shell-with-python-child-process.md#evidence)). A real Windows PC is still missing.
+- **Which local models are good enough:** tests have started. No model has been chosen.
+- **First run:** a clickable mock-up exists. Nobody outside the project has tried it yet.
+- **Chat screen:** fixes for display defects.
 
----
+The desktop app itself starts only when the window test passes on a real Windows PC, a local model passes the tests, and people can finish the mock-up without help.
 
-## Release Gates Before `main` Promotion
+## Planned
 
-- Run the maintenance-window migration (`python -m app.db.migrate`) and operator smoke checks documented in [OPERATIONS.md](OPERATIONS.md).
-- Confirm hosted GitHub Actions pass and configure branch protection requiring **Backend (sqlite)**, **Backend (postgres)**, **Frontend**, **Browser contracts**, and **Windows hook** (`#25`).
-- Validate Antigravity (AGY) CLI harness and `SessionStart` hook behavior (`scripts/check-harness.ps1`, `scripts/test-session-hook.ps1`, `#24`).
-- Keep optional PaaS auto-deployments held on `staging` (`"git": { "deploymentEnabled": false }` in `vercel.json` and `frontend/vercel.json`, and `main`-only triggers for Cloudflare Workers `gpt-craft-backend`).
+In this order. Each step is a release of its own.
 
----
+1. **An assistant that sets itself up:** checks the computer, recommends and downloads a model, then chats privately. Guided cloud setup for weaker computers. Signed installers for Mac and Windows.
+2. **Questions about my files:** read-only, in one folder that the user picks.
+3. **Changes to my files:** through one [permission broker](adr/0009-one-permission-broker.md), with an approval window and undo. Automatic updates.
+4. **Commands and MCP servers:** in a sandbox on the Mac. On Windows only when a real sandbox exists.
 
-## Target Roadmap (Hark-Pro Personal Agent SaaS)
-
-The capabilities below define the target multi-tenant Personal Agent SaaS roadmap and are **not yet shipped**:
-
-1. **Per-User Isolated Execution Sandboxes**: Replace host workspace execution (`backend/app/ai/tools/workspace.py`) and host `stdio` MCP subprocesses with ephemeral, per-user/per-session isolated containers or microVM sandboxes so multi-tenant users can safely execute code, files, and tools with strict tenant isolation.
-2. **Tier 3 Safety Controls & Built-In Research Tools**: Add explicit Tier 3 (destructive/external action) tooling and built-in web research tools with per-action confirmation policies.
-3. **Encrypted Credential Vault & Third-Party Integrations**: Add per-user encrypted secrets storage and scoped OAuth/API integrations (calendar, email, issue trackers, cloud storage, external remote MCP connectors) with strict `user_id` + RLS tenant isolation.
-4. **Semantic Cross-Session User Memory**: Upgrade runtime `UserMemory` retrieval/extraction beyond SQL + regex heuristics while preserving strict per-user isolation and zero cross-user leakage or model training.
-5. **Verified Billing & Plan Entitlements**: Integrate verified billing webhooks (e.g., Stripe) to safely re-enable `free` -> `super` / `hyper` upgrades and enforce tier entitlements.
-6. **Live Provider & Staging Smoke Automation**: Add optional credentialed smoke tests for real auth, Groq inference, and remote MCP endpoints prior to release promotion.
+**Not part of this plan:** separate sandboxes for users of a hosted service, billing, and new hosted features.

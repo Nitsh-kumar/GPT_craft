@@ -20,6 +20,7 @@ from app.db.models import (
     User,
 )
 from app.db.session import SessionLocal, engine
+from tests.database import postgres_only
 
 
 def test_agent_uses_sqlalchemy_checkpointer():
@@ -155,12 +156,12 @@ def test_rls_enable_statements_cover_all_metadata_tables():
     assert set(statements) == expected_statements
 
 
-def test_migrate_is_idempotent_preserves_data_and_postgres_rls(registered):
+def test_migrate_is_idempotent_and_preserves_data(registered):
     data, _ = registered()
     user_id = data["user"]["id"]
 
     with SessionLocal() as db:
-        convo = Conversation(user_id=user_id, title="Pre-migration chat")
+        convo = Conversation(user_id=user_id, title="Pre-migration chat", thread_id="thread_migrate_rls")
         db.add(convo)
         db.flush()
         msg = Message(conversation_id=convo.id, role="user", content="hello")
@@ -203,26 +204,32 @@ def test_migrate_is_idempotent_preserves_data_and_postgres_rls(registered):
         assert db.query(DailyQuota).filter_by(user_id=user_id).count() == 1
         assert db.query(AgentCheckpoint).filter_by(thread_id="thread_migrate_rls").count() == 1
 
-        if engine.dialect.name == "postgresql":
-            rls_rows = db.execute(
-                text(
-                    "SELECT tablename, rowsecurity FROM pg_tables "
-                    "WHERE schemaname = current_schema()"
-                )
-            ).all()
-            rls_by_table = {row.tablename: row.rowsecurity for row in rls_rows}
-            for table_name in Base.metadata.tables:
-                assert rls_by_table.get(table_name) is True, (
-                    f"Expected RLS enabled on PostgreSQL table {table_name!r}"
-                )
 
-            policies = db.execute(
-                text(
-                    "SELECT tablename, policyname FROM pg_policies "
-                    "WHERE schemaname = current_schema()"
-                )
-            ).all()
-            backend_policies = [
-                row for row in policies if row.tablename in Base.metadata.tables
-            ]
-            assert backend_policies == []
+@postgres_only
+def test_migrate_enables_postgres_rls_without_policies():
+    migrate(engine)
+    migrate(engine)
+
+    with SessionLocal() as db:
+        rls_rows = db.execute(
+            text(
+                "SELECT tablename, rowsecurity FROM pg_tables "
+                "WHERE schemaname = current_schema()"
+            )
+        ).all()
+        rls_by_table = {row.tablename: row.rowsecurity for row in rls_rows}
+        for table_name in Base.metadata.tables:
+            assert rls_by_table.get(table_name) is True, (
+                f"Expected RLS enabled on PostgreSQL table {table_name!r}"
+            )
+
+        policies = db.execute(
+            text(
+                "SELECT tablename, policyname FROM pg_policies "
+                "WHERE schemaname = current_schema()"
+            )
+        ).all()
+        backend_policies = [
+            row for row in policies if row.tablename in Base.metadata.tables
+        ]
+        assert backend_policies == []

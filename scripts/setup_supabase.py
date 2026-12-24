@@ -1,6 +1,11 @@
+import os
+import sys
+
 import psycopg2
 
-DATABASE_URL = "postgresql://postgres.szxdgaxcviukffpiyezm:GPTCraftSupabase_2026_Key!@aws-1-ap-south-1.pooler.supabase.com:5432/postgres?sslmode=require"
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+if not DATABASE_URL:
+    sys.exit("Set DATABASE_URL to the database you want to set up, then run this script again.")
 
 def setup():
     conn = psycopg2.connect(DATABASE_URL)

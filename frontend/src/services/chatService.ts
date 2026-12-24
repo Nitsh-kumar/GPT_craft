@@ -9,8 +9,7 @@ import {
   ConversationResponse,
   HistoryMessage,
 } from '../types';
-import { readAgentStream, readChatStream } from './stream';
-import type { StreamStart } from './stream';
+import { readAgentStream, readChatStream, type StreamStart } from './stream';
 
 function resolveApiBaseUrl(): string {
   return import.meta.env.VITE_API_BASE_URL !== undefined && import.meta.env.VITE_API_BASE_URL !== ''
@@ -127,6 +126,7 @@ export const chatService = {
     return readAgentStream(response.body, {
       onChunk,
       onEvent,
+      onStart,
       initialConversationId: conversationId || '',
     });
   },

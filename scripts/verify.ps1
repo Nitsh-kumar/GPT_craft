@@ -28,16 +28,7 @@ Write-Host "[OK] Session hook tests passed!" -ForegroundColor Green
 Write-Host "`n[3/$totalSteps] Running Backend Pytest Suite..." -ForegroundColor Yellow
 Push-Location (Join-Path $repoRoot "backend")
 try {
-    $winVenvPython = Join-Path "." (Join-Path ".venv" (Join-Path "Scripts" "python.exe"))
-    $posixVenvPython = Join-Path "." (Join-Path ".venv" (Join-Path "bin" "python"))
-    if (Test-Path -LiteralPath $winVenvPython) {
-        $pythonCmd = $winVenvPython
-    } elseif (Test-Path -LiteralPath $posixVenvPython) {
-        $pythonCmd = $posixVenvPython
-    } else {
-        $pythonCmd = "python"
-    }
-    & $pythonCmd -m pytest -v
+    uv run --locked python -m pytest -v
     if ($LASTEXITCODE -ne 0) {
         throw "Backend pytest failed with exit code $LASTEXITCODE"
     }
@@ -58,12 +49,14 @@ try {
     Write-Host "[OK] Frontend unit tests passed!" -ForegroundColor Green
 
     # 5. Frontend TypeScript Type-Check
-    Write-Host "`n[5/$totalSteps] Running Frontend TypeScript Check (npm run lint)..." -ForegroundColor Yellow
+    Write-Host "`n[5/$totalSteps] Running Frontend TypeScript and lint checks..." -ForegroundColor Yellow
+    npm run typecheck
+    if ($LASTEXITCODE -ne 0) { throw "TypeScript check failed" }
     npm run lint
     if ($LASTEXITCODE -ne 0) {
-        throw "Frontend TypeScript check failed with exit code $LASTEXITCODE"
+        throw "Frontend lint failed with exit code $LASTEXITCODE"
     }
-    Write-Host "[OK] Frontend TypeScript check passed!" -ForegroundColor Green
+    Write-Host "[OK] Frontend typecheck and lint passed!" -ForegroundColor Green
 
     # 6. Frontend Stream Tests
     Write-Host "`n[6/$totalSteps] Running Frontend Stream Tests (npm test)..." -ForegroundColor Yellow

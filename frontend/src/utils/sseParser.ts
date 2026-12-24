@@ -1,3 +1,4 @@
+import type { StreamStart } from '../services/stream.ts';
 import type { SseEventEnvelope } from '../types/index.ts';
 
 interface RawSsePayload {
@@ -6,6 +7,7 @@ interface RawSsePayload {
   token?: string;
   content?: string;
   actionId?: string;
+  toolCallId?: string;
   tool?: string;
   toolName?: string;
   args?: Record<string, unknown>;
@@ -22,6 +24,7 @@ interface RawSsePayload {
   conversationId?: string | number;
   conversation_id?: string | number;
   tokensUsed?: number;
+  usage_estimated?: boolean;
   tokens_used?: number;
   tokensRemaining?: number;
   tokens_remaining?: number;
@@ -32,9 +35,18 @@ interface RawSsePayload {
   error?: string;
 }
 
-function normalizeEnvelope(eventName: string | null, data: RawSsePayload): SseEventEnvelope | null {
+function normalizeEnvelope(eventName: string | null, data: RawSsePayload): SseEventEnvelope | StreamStart | null {
   const kind = eventName || data.type;
   switch (kind) {
+    case 'start': {
+      const id = Number(data.conversationId ?? data.conversation_id);
+      return id > 0 ? {
+        type: 'start',
+        conversation_id: id,
+        model_used: data.modelUsed ?? data.model_used ?? '',
+        mode_used: data.modeUsed ?? data.mode_used ?? '',
+      } : null;
+    }
     case 'thought':
       return typeof data.thought === 'string' ? { type: 'thought', thought: data.thought } : null;
     case 'token':
@@ -68,6 +80,7 @@ function normalizeEnvelope(eventName: string | null, data: RawSsePayload): SseEv
             : undefined;
       return {
         type: 'action_result',
+        ...(typeof data.toolCallId === 'string' ? { toolCallId: data.toolCallId } : {}),
         actionId: String(data.actionId ?? ''),
         tool: String(data.tool ?? ''),
         output: String(data.output ?? ''),
@@ -83,6 +96,7 @@ function normalizeEnvelope(eventName: string | null, data: RawSsePayload): SseEv
         status: data.status,
         totalSteps: data.totalSteps,
         conversationId: rawConvId !== undefined && rawConvId !== null ? String(rawConvId) : undefined,
+        ...(typeof data.usage_estimated === 'boolean' ? { usageEstimated: data.usage_estimated } : {}),
         tokensUsed: data.tokensUsed ?? data.tokens_used,
         tokensRemaining: data.tokensRemaining ?? data.tokens_remaining,
         modelUsed: data.modelUsed ?? data.model_used,
@@ -100,11 +114,11 @@ export function parseSseBuffer(
   existingBuffer: string,
   incomingChunk: string,
   flush = false
-): { events: SseEventEnvelope[]; remaining: string } {
+): { events: Array<SseEventEnvelope | StreamStart>; remaining: string } {
   const normalized = (existingBuffer + incomingChunk).replace(/\r\n/g, '\n');
   const blocks = normalized.split('\n\n');
   const remaining = flush ? '' : (blocks.pop() ?? '');
-  const events: SseEventEnvelope[] = [];
+  const events: Array<SseEventEnvelope | StreamStart> = [];
 
   for (const rawBlock of blocks) {
     const block = rawBlock.trim();

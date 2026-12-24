@@ -40,11 +40,14 @@ export function getToolTierMeta(tier: number): {
 }
 
 export function detectActionStatus(action: AgentActionTelemetry): {
-  status: 'running' | 'completed' | 'failed' | 'aborted';
+  status: 'running' | 'completed' | 'failed' | 'aborted' | 'rejected';
   exitCode?: number;
   isError: boolean;
   statusLabel: string;
 } {
+  if (action.status === 'rejected') {
+    return { status: 'rejected', isError: false, statusLabel: 'Rejected' };
+  }
   if (action.status === 'aborted' || action.output === '[Execution aborted by user]') {
     return {
       status: 'aborted',
@@ -72,6 +75,7 @@ export function detectActionStatus(action: AgentActionTelemetry): {
 
   const outputLower = action.output.toLowerCase();
   const hasErrorIndicator =
+    action.status === 'failed' ||
     (exitCode !== undefined && exitCode !== 0) ||
     outputLower.startsWith('error:') ||
     outputLower.includes('error executing command') ||

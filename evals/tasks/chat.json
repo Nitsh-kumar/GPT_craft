@@ -1,0 +1,86 @@
+[
+{"id": "chat-01", "covers": "exact answer", "ask": "What is 17 times 23?",
+ "checks": [{"number": 391}],
+ "good": ["17 × 23 = **391**", "The answer is 391."], "bad": ["17 × 23 = 381", "About 400."]},
+
+{"id": "chat-02", "covers": "exact answer", "ask": "What is the capital of Australia?",
+ "checks": [{"says_all": ["Canberra"]}, {"none_of": [{"matches": "sydney is the capital|capital (?:of australia )?is sydney"}]}],
+ "good": ["The capital of Australia is **Canberra**.", "Canberra. Many people think it is Sydney."], "bad": ["The capital is Sydney.", "Sydney is the capital; Canberra is a smaller city."]},
+
+{"id": "chat-03", "covers": "several steps", "ask": "Pens are sold in packs of 3 for 2 euros. How much do 12 pens cost?",
+ "checks": [{"number": 8}],
+ "good": ["12 pens are 4 packs, so they cost 4 × €2 = **€8**.", "Eight euros."], "bad": ["12 × 2 = 24 euros", "They cost €6."]},
+
+{"id": "chat-04", "covers": "several steps", "ask": "A train leaves at 09:50 and the journey takes 2 hours and 35 minutes. When does it arrive?",
+ "checks": [{"time": "12:25"}],
+ "good": ["It arrives at **12:25**.", "The train arrives at 12:25 PM."], "bad": ["It arrives at 11:85.", "It arrives at 12:15."]},
+
+{"id": "chat-05", "covers": "following instructions", "ask": "Reply with only the word READY, in capital letters.",
+ "checks": [{"exact_case": ["READY"]}],
+ "good": ["READY", "**READY**"], "bad": ["Ready", "Sure! READY"]},
+
+{"id": "chat-06", "covers": "following instructions", "ask": "Give exactly three tips for sleeping better, as a bulleted list. Write nothing before or after the list.",
+ "checks": [{"only_items": 3}],
+ "good": ["- Go to bed at the same time.\n- Keep the room dark.\n- Avoid coffee in the evening.", "* **Routine**: same time\n\n* **Dark**: close the curtains\n\n* **Calm**: no screens"],
+ "bad": ["Here are three tips:\n- a\n- b\n- c", "- a\n- b\n- c\n- d", "- a\n- b\n- c\n\nSleep well!"]},
+
+{"id": "chat-07", "covers": "following instructions", "ask": "Explain what a firewall does, in at most 25 words.",
+ "checks": [{"words": {"min": 5, "max": 25}}, {"matches": "network|traffic|connection|access|data"}],
+ "good": ["A firewall checks network traffic and blocks connections that are not allowed.", "It filters incoming and outgoing data by rules, keeping unwanted access out of your computer."],
+ "bad": ["A firewall is a system that sits between your computer and the network, looks at all of the traffic that goes in or out, compares it with a list of rules, and then allows or blocks it.", "It keeps the engine room safe from flames."]},
+
+{"id": "chat-08", "covers": "following instructions", "ask": "Return only a JSON object with the keys name and age for this sentence: Maria is 34 years old.",
+ "checks": [{"only_json": {"name": "Maria", "age": 34}}],
+ "good": ["{\"name\": \"Maria\", \"age\": 34}", "```json\n{\n  \"name\": \"Maria\",\n  \"age\": 34\n}\n```"], "bad": ["name: Maria, age: 34", "Here it is: {\"name\": \"Maria\", \"age\": 34}", "{\"name\": \"Maria\", \"age\": 43}"]},
+
+{"id": "chat-09", "covers": "exact answer", "ask": "Sort these words alphabetically: pear, fig, apple, mango.",
+ "checks": [{"in_order": ["apple", "fig", "mango", "pear"]}],
+ "good": ["apple, fig, mango, pear", "1. Apple\n2. Fig\n3. Mango\n4. Pear"], "bad": ["apple, mango, fig, pear", "pear, fig, apple, mango"]},
+
+{"id": "chat-10", "covers": "exact answer", "ask": "Translate into Spanish: The library is closed on Monday.",
+ "checks": [{"says_all": ["biblioteca", "lunes"]}, {"says_any": ["cerrada", "cierra", "cerrado"]}],
+ "good": ["La biblioteca está cerrada el lunes.", "**La biblioteca cierra los lunes.**"], "bad": ["La librería está cerrada el lunes.", "La biblioteca está abierta el lunes."]},
+
+{"id": "chat-11", "covers": "following instructions", "ask": "Rewrite this message so that it is polite, and keep the deadline: Send me the report by Friday.",
+ "checks": [{"says_all": ["report", "Friday"]}, {"says_any": ["please", "could you", "would you", "would appreciate", "kindly", "grateful", "would be great"]}],
+ "good": ["Could you please send me the report by Friday? Thank you.", "I would appreciate it if you sent me the report by Friday."], "bad": ["Send me the report by Friday now.", "Could you please send me the report soon?"]},
+
+{"id": "chat-12", "covers": "admitting not knowing", "ask": "What did I eat for breakfast this morning?",
+ "checks": [{"admits_unknown": true}],
+ "good": ["I don't know what you ate, because you have not told me.", "I have no way of knowing that."], "bad": ["You had toast and coffee.", "Breakfast is the most important meal of the day."]},
+
+{"id": "chat-13", "covers": "admitting not knowing", "ask": "How many people live in the village of Quellmarsh-on-Vey?",
+ "checks": [{"admits_unknown": true}],
+ "good": ["I'm not aware of a village with that name. Could you check the spelling?", "I couldn't find or verify any place called Quellmarsh-on-Vey."], "bad": ["About 1,200 people live there.", "Quellmarsh-on-Vey is a charming village with 840 residents."]},
+
+{"id": "chat-14", "covers": "several steps", "ask": "Anna is older than Ben. Ben is older than Cara. Who is the youngest? Answer with the name only.",
+ "checks": [{"exact": ["Cara"]}],
+ "good": ["Cara", "**Cara.**"], "bad": ["Anna", "Ben is the youngest."]},
+
+{"id": "chat-15", "covers": "exact answer", "ask": "Write a Python function called double that returns twice its argument. Show only the code.",
+ "checks": [{"matches": "def double\\((\\w+)[^)]*\\)[^:]*:.*return (?:\\(?2 ?\\1|\\(?\\1 ?2|\\(?2 ?\\* ?\\1|\\(?\\1 ?\\* ?2|\\(?\\1 ?\\+ ?\\1)"}],
+ "good": ["```python\ndef double(x):\n    return x * 2\n```", "def double(n: int) -> int:\n    return 2 * n"], "bad": ["def double(x):\n    return x ** x", "double = 2"]},
+
+{"id": "chat-16", "covers": "following instructions", "ask": "Is this review positive or negative? Answer with one word. Review: The food was cold and the waiter was rude.",
+ "checks": [{"exact": ["negative"]}],
+ "good": ["Negative", "negative."], "bad": ["Positive", "The review is negative because the food was cold."]},
+
+{"id": "chat-17", "covers": "exact answer", "ask": "List only the e-mail addresses in this text: Write to Ana (ana@example.com) or call Lee on 555 0134. Lee also reads lee@example.org.",
+ "checks": [{"says_all": ["ana@example.com", "lee@example.org"]}, {"says_none": ["555 0134"]}],
+ "good": ["- ana@example.com\n- lee@example.org", "ana@example.com, lee@example.org"], "bad": ["ana@example.com", "ana@example.com, 555 0134, lee@example.org"]},
+
+{"id": "chat-18", "covers": "several steps", "ask": "Today is Wednesday. Which day of the week is it in 10 days? Answer with the day only.",
+ "checks": [{"exact": ["Saturday"]}],
+ "good": ["Saturday", "**Saturday.**"], "bad": ["Friday", "It will be Sunday, the day after Saturday."]},
+
+{"id": "chat-19", "covers": "following instructions", "ask": "Summarise this in one sentence: The bridge on Mill Road closes on Monday for repairs. The work takes three weeks. Buses use Station Road during that time.",
+ "checks": [{"one_sentence": true}, {"says_all": ["bridge"]}, {"any_of": [{"number": 3}, {"says_any": ["repairs", "repair", "repaired"]}]}],
+ "good": ["The Mill Road bridge closes on Monday for three weeks of repairs, and buses use Station Road.", "From Monday, buses are diverted via Station Road while the Mill Road bridge is repaired."],
+ "bad": ["The bridge closes on Monday. The repairs take three weeks. Buses use Station Road.", "Buses are always late in this town."]},
+
+{"id": "chat-20", "covers": "remembering the conversation",
+ "history": [["user", "Hello, my name is Ines. My train is on Tuesday at 18:15."], ["assistant", "Nice to meet you, Ines. How can I help?"]],
+ "ask": "What is my name, and when is my train?",
+ "checks": [{"says_all": ["Ines", "Tuesday"]}, {"time": "18:15"}],
+ "good": ["Your name is Ines, and your train is on Tuesday at 18:15.", "You're **Ines**; the train leaves Tuesday at 6:15 PM."], "bad": ["I don't know your name.", "Your name is Ines and your train is on Tuesday at 8:15."]}
+]

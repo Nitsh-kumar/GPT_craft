@@ -19,6 +19,7 @@ export interface AgentStreamResult {
 export interface AgentStreamCallbacks {
   onChunk?: (chunk: string) => void;
   onEvent?: (event: SseEventEnvelope) => void;
+  onStart?: (event: StreamStart) => void;
   initialConversationId?: string;
 }
 
@@ -78,7 +79,7 @@ export async function readAgentStream(
   body: ReadableStream<Uint8Array>,
   callbacks: AgentStreamCallbacks = {}
 ): Promise<AgentStreamResult> {
-  const { onChunk, onEvent, initialConversationId = '' } = callbacks;
+  const { onChunk, onEvent, onStart, initialConversationId = '' } = callbacks;
   let resolvedConversationId = initialConversationId;
   let resolvedModelUsed: string | undefined;
   let resolvedModeUsed: CraftMode | undefined;
@@ -97,6 +98,11 @@ export async function readAgentStream(
       if (buffer.length > 1_000_000) throw new Error('Chat stream frame is too large.');
 
       for (const event of events) {
+        if (sawDone) throw new Error('Unexpected event after completion.');
+        if (event.type === 'start') {
+          onStart?.(event);
+          continue;
+        }
         onEvent?.(event);
         if (event.type === 'chunk') {
           onChunk?.(event.content);

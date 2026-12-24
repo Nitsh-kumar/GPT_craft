@@ -4,11 +4,22 @@ from fastapi.responses import StreamingResponse
 
 
 class CancellableStreamingResponse(StreamingResponse):
-    def __init__(self, *args, on_disconnect, **kwargs):
+    def __init__(self, *args, on_disconnect, on_close, **kwargs):
         super().__init__(*args, **kwargs)
         self.on_disconnect = on_disconnect
+        self.on_close = on_close
 
     async def __call__(self, scope, receive, send):
+        try:
+            await self._deliver(scope, receive, send)
+        finally:
+            # The client may have left before the first event, so that nothing ran.
+            with anyio.CancelScope(shield=True):
+                await self.on_close()
+        if self.background is not None:
+            await self.background()
+
+    async def _deliver(self, scope, receive, send):
         async with anyio.create_task_group() as group:
             async def deliver():
                 try:
@@ -25,5 +36,3 @@ class CancellableStreamingResponse(StreamingResponse):
                 self.on_disconnect()
             finally:
                 group.cancel_scope.cancel()
-        if self.background is not None:
-            await self.background()

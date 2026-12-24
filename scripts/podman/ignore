@@ -1,0 +1,10 @@
+# Used for both images. Local settings and databases must never enter an image.
+**/.env
+**/.env.*
+**/*.db
+**/.venv
+**/node_modules
+**/dist
+**/__pycache__
+**/test-results
+**/playwright-report

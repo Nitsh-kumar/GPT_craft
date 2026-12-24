@@ -1,0 +1,29 @@
+[project]
+name = "gptcraft"
+version = "0.1.0"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "fastapi>=0.162.5,<0.163",
+    "uvicorn>=0.54.0,<0.55",
+    "pydantic[email]>=2.14.3,<3",
+    "pydantic-settings>=2.16.2,<3",
+    "sqlalchemy>=2.1.8,<3",
+    "psycopg2-binary>=2.9.13,<3",
+    "python-jose[cryptography]>=3.5.0,<4",
+    "passlib[argon2]>=1.7.4,<2",
+    "python-multipart>=0.0.33,<0.1",
+    "authlib>=1.9.5,<2",
+    "httpx>=0.28.1,<0.29",
+    "itsdangerous>=2.2.0,<3",
+    "langchain-core>=1.8.0,<2",
+    "langchain-groq>=1.1.3,<2",
+    "langgraph>=1.2.20,<2",
+    "requests>=2.34.2,<3",
+]
+
+[dependency-groups]
+dev = ["pytest>=9.2.0,<10"]
+
+[tool.uv]
+# OneDrive-backed Windows checkouts cannot reliably hardlink the uv cache.
+link-mode = "copy"

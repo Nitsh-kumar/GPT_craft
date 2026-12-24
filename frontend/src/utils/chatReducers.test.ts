@@ -122,3 +122,16 @@ test('markAbortedActions marks unresolved assistant actions as aborted', () => {
   assert.equal(aborted.actions?.[0]?.status, 'aborted');
   assert.equal(aborted.actions?.[0]?.output, '[Execution aborted by user]');
 });
+
+test('resumed calls show one terminal action under the provider ID', () => {
+  const pending = applyAgentSseEvent(baseAssistantMessage(), {
+    type: 'action_call', actionId: 'provider', tool: 'edit', args: {}, tier: 2,
+  });
+  for (const status of ['completed', 'rejected', 'failed']) {
+    const result = applyAgentSseEvent(pending, {
+      type: 'action_result', actionId: 'approval', toolCallId: 'provider',
+      tool: 'edit', output: 'result', status,
+    });
+    assert.deepEqual(result.actions?.map(a => [a.actionId, a.status]), [['provider', status]]);
+  }
+});

@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, ForeignKey, Date, LargeBinary
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
@@ -86,10 +88,16 @@ class UserDailyLimit(Base):
 class Conversation(Base):
     """Conversation database model"""
     __tablename__ = "conversations"
+    # SQLite would otherwise give the id of a deleted conversation to a new one.
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     title = Column(String, nullable=False, default="New Conversation")
+    # Unique for all time, unlike id. Work that can outlive a conversation, such as a
+    # running reply and its checkpoints, is tied to this. Nullable so that a release
+    # without the column can still be rolled back to; migrate fills in the gaps.
+    thread_id = Column(String, unique=True, index=True, default=lambda: uuid4().hex)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -180,6 +188,12 @@ class AgentApproval(Base):
     model_used = Column(String, nullable=True)
     status = Column(String, default="pending", nullable=False)
     user_feedback = Column(Text, nullable=True)
+    # What became of the action after approval. Empty while that is not known.
+    outcome = Column(String, nullable=True)
+    result = Column(Text, nullable=True)
+    run_parameters = Column(Text, nullable=True)  # Only if the user changed them.
+    tool_call_id = Column(String, nullable=True)
+    message_id = Column(Integer, nullable=True)  # The user message this action belongs to.
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 

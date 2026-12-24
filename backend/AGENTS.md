@@ -1,30 +1,32 @@
 # Backend instructions
 
-Use a Python 3.12 virtual environment in `backend/`. Install dev and test tools with hashes:
-`.venv/bin/python -m pip install --require-hashes -r requirements-dev.lock`
-(or `.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-dev.lock` on Windows).
-`requirements.in` is the canonical runtime source; `requirements.lock` (referenced by `requirements.txt`) and `requirements-dev.lock` are committed hashed resolutions. Runtime-only installs use `python -m pip install --require-hashes -r requirements.lock`.
+Python 3.14 with uv. Run `uv sync --locked` from `backend/`. The desktop app will start this same code as a child process ([ADR 0006](../docs/adr/0006-tauri-shell-with-python-child-process.md)), so keep it free of assumptions about a server, a terminal or the current folder.
 
-## Architecture & Contracts
+## Structure and contracts
 
-- Routes (`app/api/routes/`) own HTTP transport and dependencies. Services (`app/services/`) own admission, policy, and orchestration. DB modules (`app/db/`) own transactions. The AI engine (`app/ai/`) owns LangGraph graphs, tools, MCP adapters, and provider factory (`app/ai/llm.py`).
-- Call the shared reservation/settlement interface (`TokenUsageCRUD` / `ChatService`) for both JSON and SSE. No transaction may span inference; use UTC for quota dates and rate-limit windows.
-- Authoritative HTTP/SSE contracts and accounting rules live in [`docs/OPERATIONS.md`](../docs/OPERATIONS.md) and the Pydantic schemas ([`app/schemas/auth.py`](app/schemas/auth.py), [`app/schemas/chat.py`](app/schemas/chat.py), [`app/schemas/memory.py`](app/schemas/memory.py)). Any schema or event change requires matching updates in [`frontend/src/types/index.ts`](../frontend/src/types/index.ts), clients, and HTTP/SSE tests.
+- Routes (`app/api/routes/`) handle HTTP only. Services (`app/services/`) hold rules and orchestration. `app/db/` owns transactions. `app/ai/` owns the graph, tools, MCP and the model factory ([`app/ai/llm.py`](app/ai/llm.py)).
+- No database transaction may stay open during a model call.
+- The contracts are in [`docs/OPERATIONS.md`](../docs/OPERATIONS.md#contracts) and `app/schemas/`. When one changes, update [`frontend/src/types/index.ts`](../frontend/src/types/index.ts), the clients and the tests with it.
 
-## Multi-Tenant Safety & Memory Boundaries
+## Database
 
-- **Tenant Isolation**: Every read/write across conversations, messages, approvals, memories (`UserPreferences`, `UserMemory`), and LangGraph checkpoints must verify `user_id` ownership; inactive users receive `403`. PostgreSQL Row-Level Security (RLS) is enabled in [`app/db/migrate.py`](app/db/migrate.py) across all internal tables with no browser Data API policies; never leak cross-tenant data or train models on tenant data.
-- **Runtime Memory vs. Harness Memory**: Application memory ([`app/services/memory.py`](app/services/memory.py) and [`app/api/routes/memory.py`](app/api/routes/memory.py) at `/memory/preferences`, `/memory`, `/memory/{memory_id}`) uses SQL + deterministic regex heuristics. Mem0 belongs strictly to the `.agents/` developer harness.
+- SQLite on the desktop, PostgreSQL for the hosted version ([ADR 0008](../docs/adr/0008-sqlite-on-the-desktop.md)). Changes to `app/db/`, checkpoints or accounting must pass on both.
+- Only `uv run --locked python -m app.db.migrate` creates or changes tables. Importing or starting the app never does.
+- App memory ([`app/services/memory.py`](app/services/memory.py)) uses SQL and fixed rules, not Mem0.
 
-## Agent Studio, Sandbox Gating & HITL Checkpointing
+## Tools and approvals
 
-- **Sandbox Gating**: Host workspace tools ([`app/ai/tools/workspace.py`](app/ai/tools/workspace.py)) and host `stdio` MCP servers ([`app/ai/mcp/manager.py`](app/ai/mcp/manager.py)) are **dev / single-operator gated only** until per-user isolated sandboxes exist.
-- **Implemented Tools & Guardrails**: `app/ai/tools/workspace.py` implements Tier 1 read-only tools (`read_workspace_file`, `list_workspace_directory`, `search_workspace_symbols`, output truncated to 4,000 characters) and Tier 2 HITL tools (`edit_workspace_file`, `run_terminal_command`, workspace-root confined, 30-second execution timeout, interactive `stdin` rejected). Built-in Tier 3 tools and built-in web research tools do not exist yet.
-- **HITL & Durable Checkpoints**: Tier 2 mutations suspend via LangGraph `interrupt()`, persist via custom ORM `SQLAlchemyCheckpointSaver` ([`app/ai/graph/checkpointer.py`](app/ai/graph/checkpointer.py) tables `agent_checkpoints`, `agent_checkpoint_blobs`, `agent_checkpoint_writes`) and `AgentApproval`, and resume only via `POST /chat/approval`. `generation_timeout_seconds` ([`app/core/config.py`](app/core/config.py)) defaults to `60` (`le=90`).
-- Reference [`docs/adr/0002-personal-agent-execution-boundaries.md`](../docs/adr/0002-personal-agent-execution-boundaries.md) and [`docs/adr/0003-hitl-interruption-and-approval-protocol.md`](../docs/adr/0003-hitl-interruption-and-approval-protocol.md).
+- [`app/ai/tools/workspace.py`](app/ai/tools/workspace.py) has read tools (Tier 1) and edit and command tools (Tier 2). MCP tools count as Tier 2 unless configured otherwise. The built-in tools and local `stdio` MCP servers exist only with `GPTCRAFT_SINGLE_OPERATOR=true`.
+- Keep the limits: paths inside the workspace folder, 4,000 characters of output, a 30-second default per command, no interactive input. A command ends together with the programs it started that can be found, which is not all of them ([`process.py`](app/ai/tools/process.py)).
+- Tier 2 actions pause the graph, are stored, and continue only through `POST /chat/approval`. An approval runs once, and only for the action shown. Its outcome is recorded by [`app/services/actions.py`](app/services/actions.py), also when nobody is listening any more. Never report that nothing happened unless that is certain. Read [ADR 0003](../docs/adr/0003-hitl-interruption-and-approval-protocol.md) before changing this. In the desktop app, [one broker](../docs/adr/0009-one-permission-broker.md) will replace it.
 
-## Testing & Migrations
+## Tests
 
-- Inject offline provider fakes via [`app/ai/llm.py`](app/ai/llm.py); never use live credentials in automated tests.
-- Run `python -m pytest -q` (defaults to a temporary SQLite database; set `GPTCRAFT_TEST_DATABASE_URL` for PostgreSQL concurrency coverage).
-- Schema creation/import is explicit (`python -m app.db.migrate`), never an import/startup side effect. Follow the maintenance-window runbook in [`docs/OPERATIONS.md`](../docs/OPERATIONS.md) before deployment.
+- `uv run --locked python -m pytest -q` uses a temporary SQLite file. For PostgreSQL set `GPTCRAFT_TEST_DATABASE_URL` to a database whose name ends in `_test`. The [check command](../AGENTS.md#check-command) runs both when podman is available.
+- Replace the model with the fakes in [`tests/fakes.py`](tests/fakes.py). Tests never use the network or real credentials.
+
+## Hosted version only
+
+- Every query for conversations, messages, approvals, memories and checkpoints checks `user_id`. Inactive users get `403`. The application connects as the database owner, which row-level security does not restrict, so these checks are the protection.
+- JSON and streaming replies use the same quota reservation and settlement (`TokenUsageCRUD`, `ChatService`). Quota days and rate limits use UTC.
+- Follow the runbook in [`docs/OPERATIONS.md`](../docs/OPERATIONS.md#migration-before-deployment) before a deployment.

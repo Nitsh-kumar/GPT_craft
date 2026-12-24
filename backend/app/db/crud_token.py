@@ -4,17 +4,18 @@ from dataclasses import dataclass
 from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import case, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from app.ai.llm import PLAN_QUOTAS
 from app.core.config import get_settings
-from app.db.models import DailyQuota, QuotaReservation, Message, GenerationDetails, Conversation
+from app.db.crud_chat import lock_conversation
+from app.db.models import DailyQuota, QuotaReservation, Message, GenerationDetails
 
 
 @dataclass(frozen=True)
 class AssistantReply:
     conversation_id: int
+    thread_id: str
     content: str
     model: str
     mode: str
@@ -25,9 +26,8 @@ def utc_now():
 
 
 def insert_once(db, model, values, keys):
-    dialect = db.get_bind().dialect.name
-    insert = pg_insert if dialect == "postgresql" else sqlite_insert
-    db.execute(insert(model).values(**values).on_conflict_do_nothing(index_elements=keys))
+    dialect = postgresql if db.get_bind().dialect.name == "postgresql" else sqlite
+    db.execute(dialect.insert(model).values(**values).on_conflict_do_nothing(index_elements=keys))
 
 
 class TokenUsageCRUD:
@@ -57,7 +57,20 @@ class TokenUsageCRUD:
         return result
 
     @staticmethod
-    def reserve(db, user_id, tier, tokens, request_id=None):
+    def _take(db, user_id, day, wanted, at_least):
+        """Lock the day's row and return how many of the wanted tokens it has, or None if too few.
+
+        The caller subtracts them in the same transaction, so that parallel requests can
+        never be given the same tokens.
+        """
+        remaining = db.scalar(select(DailyQuota.tokens_remaining).where(
+            DailyQuota.user_id == user_id, DailyQuota.date == day).with_for_update())
+        given = min(wanted, remaining or 0)
+        return given if given >= at_least else None
+
+    @staticmethod
+    def reserve(db, user_id, tier, tokens, request_id=None, at_least=None):
+        """Admit a request and set its tokens aside, or fewer of them but not under `at_least`."""
         now = utc_now()
         epoch, day = int(now.timestamp()), now.date()
         window = epoch // 60
@@ -78,6 +91,11 @@ class TokenUsageCRUD:
         except IntegrityError:
             db.rollback()
             raise HTTPException(409, "This request was already submitted. Reload the conversation before retrying.")
+        given = TokenUsageCRUD._take(db, user_id, day, tokens, tokens if at_least is None else at_least)
+        if given is not None and given != tokens:
+            tokens = given
+            db.execute(update(QuotaReservation).where(QuotaReservation.id == reservation_id)
+                       .values(reserved_tokens=tokens))
         fresh_window = DailyQuota.burst_window != window
         changed = db.execute(update(DailyQuota).where(
             DailyQuota.user_id == user_id, DailyQuota.date == day,
@@ -102,13 +120,47 @@ class TokenUsageCRUD:
         return reservation_id
 
     @staticmethod
+    def extend(db, reservation_id, tokens, at_least):
+        """Raise an open reservation to `tokens`, or to what the day still has but not under `at_least`.
+
+        Returns the size of the reservation, which never shrinks. Raises 402 if too little is left.
+        """
+        # Written without a change to lock the row, in the same order as finish().
+        claimed = db.execute(update(QuotaReservation).where(
+            QuotaReservation.id == reservation_id, QuotaReservation.status == "pending"
+        ).values(status="pending").returning(
+            QuotaReservation.user_id, QuotaReservation.date, QuotaReservation.reserved_tokens
+        )).first()
+        if claimed is None:
+            db.rollback()
+            raise RuntimeError("Reservation already settled or expired")
+        user_id, day, reserved = claimed
+        more = max(0, tokens - reserved)
+        given = TokenUsageCRUD._take(db, user_id, day, more, max(0, at_least - reserved))
+        if given is None:
+            db.rollback()
+            raise HTTPException(402, "Insufficient token quota for this conversation and response.")
+        db.execute(update(DailyQuota).where(DailyQuota.user_id == user_id, DailyQuota.date == day)
+                   .values(tokens_remaining=DailyQuota.tokens_remaining - given))
+        db.execute(update(QuotaReservation).where(QuotaReservation.id == reservation_id)
+                   .values(reserved_tokens=reserved + given))
+        db.commit()
+        return reserved + given
+
+    @staticmethod
     def finish(db, reservation_id, *, outcome, tokens_used=None, assistant=None):
         """Claim settlement exactly once, refund unused tokens, optionally save reply.
 
         tokens_used=None retains the full reservation (partial/unknown usage).
         Explicit 0 releases tokens on failure before any observable output.
         Accepted requests always consume one daily/burst request slot.
+
+        Rows are locked in the order conversation, approval, reservation, quota. Every
+        transaction that needs several of them keeps to it, so that none wait in a circle.
         """
+        owner = select(QuotaReservation.user_id).where(QuotaReservation.id == reservation_id).scalar_subquery()
+        may_save = assistant is not None and lock_conversation(
+            db, assistant.conversation_id, owner, assistant.thread_id)
         claimed = db.execute(update(QuotaReservation).where(
             QuotaReservation.id == reservation_id, QuotaReservation.status == "pending"
         ).values(status=outcome).returning(
@@ -134,14 +186,9 @@ class TokenUsageCRUD:
         unfunded = max(0, delta - before)
         db.execute(update(QuotaReservation).where(QuotaReservation.id == reservation_id)
                    .values(tokens_used=actual, unfunded_tokens=unfunded))
-        if assistant:
-            conversation = db.scalar(select(Conversation).where(
-                Conversation.id == assistant.conversation_id,
-                Conversation.user_id == user_id,
-            ).with_for_update())
-            if conversation is not None:
-                message = Message(conversation_id=conversation.id, role="assistant", content=assistant.content)
-                message.generation = GenerationDetails(model_used=assistant.model, mode_used=assistant.mode)
-                db.add(message)
+        if may_save:
+            message = Message(conversation_id=assistant.conversation_id, role="assistant", content=assistant.content)
+            message.generation = GenerationDetails(model_used=assistant.model, mode_used=assistant.mode)
+            db.add(message)
         db.commit()
         return actual, remaining

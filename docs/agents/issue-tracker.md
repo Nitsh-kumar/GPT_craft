@@ -1,6 +1,6 @@
 # Issue tracker: GitHub
 
-Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all operations within Antigravity (AGY) CLI workflows and `mattpocock-skills` (`research`, `prototype`, `grilling`, `domain-modeling`, `codebase-design`, `diagnosing-bugs`, `tdd`, `code-review`, `pr`, `wizard`, `writing-for-agents`).
+Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all operations.
 
 ## Conventions
 
@@ -17,6 +17,14 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
 
 File issues only into the user's own repo. Never file into `mattpocock/skills` (the upstream repo for `mattpocock-skills`) unless the user owns it. In a fork, `gh` can default to the upstream parent, so before the first `gh issue create` of a session, check the target with `gh repo view --json nameWithOwner` and confirm it with the user if it is not their repo.
+
+## Work packages
+
+Create a work package from [`work-package.md`](../../.github/ISSUE_TEMPLATE/work-package.md): one agent, one branch, one pull request.
+
+- **Check everything**: run the [check command](../../AGENTS.md#check-command). Add `--json FILE` to save the result for the report.
+- **Check the owned paths**: `uv run --no-project --python 3.14 scripts/check_ownership.py --issue <number> --base origin/staging`.
+- **Start coordinators from a `staging` checkout**: `.claude/settings.json` makes new agent worktrees start from the current commit instead of `main`.
 
 ## Pull requests as a triage surface
 

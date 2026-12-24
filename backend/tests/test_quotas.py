@@ -117,21 +117,24 @@ def test_provider_overrun_keeps_actual_usage_without_negative_allowance(register
         assert row.unfunded_tokens == 42
 
 
-def test_deleted_conversation_id_cannot_leak_reply_to_new_owner(client, registered):
+@pytest.mark.parametrize('same_owner', [False, True])
+def test_deleted_conversation_id_cannot_leak_reply_to_new_conversation(client, registered, same_owner):
     from app.db.models import Conversation
     from app.db.crud_token import AssistantReply
-    a, _ = registered()
+    a, headers_a = registered()
     b, headers_b = registered('bob@example.com')
+    if same_owner:
+        b, headers_b = a, headers_a
     with SessionLocal() as db:
         original = Conversation(user_id=a['user']['id'], title='A private conversation')
         db.add(original)
         db.commit()
-        conversation_id = original.id
+        conversation_id, thread_id = original.id, original.thread_id
         reservation = TokenUsageCRUD.reserve(db, a['user']['id'], 'free', 100)
         db.delete(original)
         db.commit()
         db.add(Conversation(id=conversation_id, user_id=b['user']['id'], title='B conversation'))
         db.commit()
         TokenUsageCRUD.finish(db, reservation, outcome='succeeded', tokens_used=42,
-                              assistant=AssistantReply(conversation_id, 'PRIVATE A RESPONSE', 'test-model', 'standard'))
+                              assistant=AssistantReply(conversation_id, thread_id, 'PRIVATE A RESPONSE', 'test-model', 'standard'))
     assert client.get(f'/chat/{conversation_id}/history', headers=headers_b).json() == []

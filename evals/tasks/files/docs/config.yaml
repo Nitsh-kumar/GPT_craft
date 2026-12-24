@@ -1,0 +1,4 @@
+port: 7421
+region: ap-south-1
+retries: 4
+log_level: info

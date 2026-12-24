@@ -73,7 +73,7 @@ def get_history(conversation_id: int, current_user: User = Depends(get_current_u
     conversation = ChatCRUD.get_conversation(db, conversation_id)
     if not conversation or conversation.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return ChatCRUD.get_messages_for_conversation(db, conversation_id)
+    return ChatService.history(db, conversation_id)
 
 
 @router.post("/approval")
@@ -102,6 +102,7 @@ async def chat_approval_endpoint(
     return CancellableStreamingResponse(
         stream(),
         on_disconnect=prepared.cancel.set,
+        on_close=lambda: ChatService.close(prepared),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -173,6 +174,7 @@ async def chat_stream_endpoint(
     return CancellableStreamingResponse(
         stream(),
         on_disconnect=prepared.cancel.set,
+        on_close=lambda: ChatService.close(prepared),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

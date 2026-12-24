@@ -303,6 +303,7 @@ def test_agent_react_loop_emits_action_call_and_action_result_sse_envelopes(clie
 
     # Check done envelope
     done_payload = [e["data"] for e in events if e["event"] == "done"][0]
+    assert done_payload["tokensUsed"] == 66  # tool request (30) plus answer (36)
     assert done_payload["totalSteps"] >= 2
     assert done_payload["status"] == "completed"
     assert done_payload["modeUsed"] == "agent"
@@ -515,6 +516,12 @@ def test_run_terminal_command_registration_and_tier():
     assert get_tool_tier("run_terminal_command") == 2
 
 
+@pytest.fixture
+def explicit_operator_approval(monkeypatch):
+    monkeypatch.setattr("app.ai.tools.workspace.interrupt", lambda payload: {"decision": "approve"})
+
+
+@pytest.mark.usefixtures("explicit_operator_approval")
 def test_run_terminal_command_successful_execution():
     import sys
     from app.ai.tools.workspace import run_terminal_command
@@ -526,6 +533,7 @@ def test_run_terminal_command_successful_execution():
     assert "Hello GPTCraft" in res
 
 
+@pytest.mark.usefixtures("explicit_operator_approval")
 def test_run_terminal_command_timeout_enforcement():
     import sys
     from app.ai.tools.workspace import run_terminal_command
@@ -536,6 +544,7 @@ def test_run_terminal_command_timeout_enforcement():
     assert "Error: Command timed out after 1 seconds." in res
 
 
+@pytest.mark.usefixtures("explicit_operator_approval")
 def test_run_terminal_command_timeout_via_env_var(monkeypatch):
     import sys
     from app.ai.tools.workspace import run_terminal_command
@@ -546,6 +555,7 @@ def test_run_terminal_command_timeout_via_env_var(monkeypatch):
     assert "Error: Command timed out after 1 seconds." in res
 
 
+@pytest.mark.usefixtures("explicit_operator_approval")
 def test_run_terminal_command_non_interactive_stdin_behavior():
     import sys
     from app.ai.tools.workspace import run_terminal_command
@@ -570,6 +580,7 @@ def test_run_terminal_command_non_interactive_stdin_behavior():
     assert "interactive git rebase" in res_git
 
 
+@pytest.mark.usefixtures("explicit_operator_approval")
 def test_run_terminal_command_path_jail_violation():
     from app.ai.tools.workspace import run_terminal_command
 
@@ -622,7 +633,8 @@ def test_run_terminal_command_hitl_mock_lifecycle():
         assert "Overridden command" in res_mod
 
 
-def test_run_terminal_command_chat_stream_approval_and_resumption(client, agent_provider):
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_run_terminal_command_chat_stream_approval_and_resumption(client, agent_provider, exit_code):
     import sys
     token = register_user(client, "terminal_approval@example.com")
     headers = {"Authorization": f"Bearer {token}"}
@@ -656,6 +668,8 @@ def test_run_terminal_command_chat_stream_approval_and_resumption(client, agent_
 
     # Step 2: Resume via POST /chat/approval with modify decision
     modified_cmd = f'"{sys.executable}" -c "print(\'Modified command executed successfully\')"'
+    if exit_code:
+        modified_cmd = f'"{sys.executable}" -c "raise SystemExit(7)"'
     res_appr = client.post(
         "/chat/approval",
         headers=headers,
@@ -676,8 +690,11 @@ def test_run_terminal_command_chat_stream_approval_and_resumption(client, agent_
     ar = [e["data"] for e in resume_events if e["event"] == "action_result"][0]
     assert ar["actionId"] == action_id
     assert ar["tool"] == "run_terminal_command"
-    assert "Modified command executed successfully" in ar["output"]
-    assert "Exit code: 0" in ar["output"]
+    assert ar["exitCode"] == exit_code
+    assert ar["status"] == ("failed" if exit_code else "completed")
+    if not exit_code:
+        assert "Modified command executed successfully" in ar["output"]
+    assert f"Exit code: {exit_code}" in ar["output"]
 
     done_ev = [e["data"] for e in resume_events if e["event"] == "done"][0]
     assert done_ev["status"] == "completed"
@@ -811,3 +828,32 @@ def test_chat_approval_reserves_quota_using_checkpointed_message_bound(client, a
     ok_events = parse_sse_blocks(ok_res.text)
     assert [e["data"] for e in ok_events if e["event"] == "done"][0]["status"] == "completed"
 
+
+
+def test_workspace_search_reports_incomplete_large_files_and_cancellation(tmp_path, monkeypatch):
+    import asyncio
+    from app.ai.tools.workspace import search_workspace_symbols
+
+    monkeypatch.setenv("GPTCRAFT_WORKSPACE_ROOT", str(tmp_path))
+    (tmp_path / "huge.txt").write_bytes(b"x" * (5 * 1024 * 1024) + b"needle")
+    result = search_workspace_symbols.invoke({"query": "needle"})
+    assert result.startswith("Partial results")
+    assert len(result) <= 4000
+
+    stop = asyncio.Event()
+    stop.set()
+    assert "cancelled" in search_workspace_symbols.invoke(
+        {"query": "needle"}, config={"configurable": {"cancel_event": stop}}
+    )
+
+
+def test_mutations_require_an_explicit_decision(tmp_path, monkeypatch):
+    from app.ai.tools.workspace import edit_workspace_file, run_terminal_command
+
+    monkeypatch.setenv("GPTCRAFT_WORKSPACE_ROOT", str(tmp_path))
+    for tool, args in [
+        (edit_workspace_file, {"path": "note.txt", "content": "pending"}),
+        (run_terminal_command, {"command": "echo pending"}),
+    ]:
+        assert tool.invoke(args).startswith("Action rejected")
+    assert not (tmp_path / "note.txt").exists()

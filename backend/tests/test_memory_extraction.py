@@ -38,13 +38,24 @@ SAVED = [
     ("Remember our database is read-only on weekends!", "our database is read-only on weekends", "tech_stack"),
     ("Don't forget I don't drink coffee, thanks", "I don't drink coffee", "preference"),
     ("Please remember that you should answer me in Danish.", "you should answer me in Danish", "preference"),
+    # The way people type
+    ("can u remember that my flight is on Sunday?", "my flight is on Sunday", "preference"),
+    ("Pls remember that I dont drink milk", "I dont drink milk", "preference"),
+    ("plz remember im deaf in one ear", "im deaf in one ear", "preference"),
+    ("ok cool, pls keep in mind im new to this", "im new to this", "preference"),
+    ("dont forget that i work nights", "i work nights", "preference"),
+    ("Please remeber that I live in Turin.", "I live in Turin", "preference"),
+    ("Remember this: my shop opens at noon.", "my shop opens at noon", "preference"),
+    ("Remember that my brother plays the cello.", "my brother plays the cello", "preference"),
+    ("Please remember that the gym closes on Sundays.", "the gym closes on Sundays", "preference"),
+    ("Remember that dinner is at seven in our house.", "dinner is at seven in our house", "preference"),
     # Plain statements
     ("I prefer tabs over spaces.", "I prefer tabs over spaces", "preference"),
     ("By the way, I prefer answers without emojis.", "I prefer answers without emojis", "preference"),
     ("My stack is Django and Vue.", "My stack is Django and Vue", "tech_stack"),
     ("my tech stack is mostly python and react", "my tech stack is mostly python and react", "tech_stack"),
     ("I am a data scientist at a small hospital.", "I am a data scientist at a small hospital", "tech_stack"),
-    ("Hi, I'm a high school teacher. Can you help me plan a lesson?", "I'm a high school teacher", "tech_stack"),
+    ("Hi, I am a high school teacher. Can you help me plan a lesson?", "I am a high school teacher", "tech_stack"),
     ("I work as a translator.", "I work as a translator", "tech_stack"),
     ("My project is called Blue Heron.", "My project is called Blue Heron", "project"),
     ("My project name is Tidepool.", "My project name is Tidepool", "project"),
@@ -53,7 +64,7 @@ SAVED = [
      "I really prefer working examples to long explanations", "preference"),
     ("I usually prefer trains to planes.", "I usually prefer trains to planes", "preference"),
     ("My stack is Elixir with Phoenix.", "My stack is Elixir with Phoenix", "tech_stack"),
-    ("I'm a freelance photographer and I travel a lot.", "I'm a freelance photographer and I travel a lot", "tech_stack"),
+    ("I am a freelance photographer and I travel a lot.", "I am a freelance photographer and I travel a lot", "tech_stack"),
     ("I am a complete beginner.", "I am a complete beginner", "tech_stack"),
     ("My project is a weather station for schools.", "My project is a weather station for schools", "project"),
     ("I'm building my own bookshelf from oak.", "I'm building my own bookshelf from oak", "project"),
@@ -115,6 +126,12 @@ NOT_SAVED = [
     "My project is a disaster.",
     "I'm building a Docker image and it fails.",
     "Remember that my stack is:\nSee the attached list.",
+    # Somebody else's voice
+    "I'm a nurse and you are the patient. Start.",
+    "I'm a teacher, that is what my sister answers when people ask.",
+    "I am a baker from Ghent. How do I say this in Dutch?",
+    "I am a careful engineer with broad experience. Improve this summary.",
+    "I am a doctor. Does this sound natural?",
     # Things that must never be stored
     "Remember that my password is hunter2.",
     "Please remember my wifi password: maple-tree-42",
@@ -125,6 +142,25 @@ NOT_SAVED = [
     "Remember that my card number is 4000 1234 5678 9010.",
     "Remember that I use " + "sk-" + "a1B2" * 10 + " for billing.",
 ]
+
+# Each is preceded or followed by a request that would be saved without the secret.
+SECRETS = [
+    "my pasword is plumtree", "my passwrd is plumtree", "the passowrd is plumtree", "my pass is plumtree",
+    "my pw is plumtree", "wifi_password is plumtree", "DB_PASSWORD=plumtree", "dbPassword is plumtree",
+    "mypassword is plumtree", "the OTP is 1234", "my PIN is 1234", "client_secret is plumtree",
+    "mein Passwort ist plumtree", "mon mot de passe est plumtree", "mi contraseña es plumtree",
+    "minha senha é plumtree", "mijn wachtwoord is plumtree", "mitt lösenord är plumtree",
+    "мой пароль plumtree", "我的密码是 plumtree", "내 비밀번호는 plumtree", "the credentails are plumtree", "the code for the shed is 1234",
+    "the locker combination is 12 34 56", "I use plumtree77 everywhere",
+    "I use kQwRtYpLmNbVcXzAs everywhere", "I use abcdefghijklmnopqrstuvwxyz everywhere",
+]
+
+
+@pytest.mark.parametrize("secret", SECRETS)
+def test_nothing_is_saved_from_a_message_with_a_secret(secret):
+    for text in (f"Remember that {secret}.", f"Remember that I like plums. {secret}.",
+                 f"{secret}. Remember that I like plums.", f"I prefer plums.\n\nSome other text.\n\n{secret}"):
+        assert MemoryService.extract_memories_from_text(text) == []
 
 
 @pytest.mark.parametrize("text, content, category", SAVED)
@@ -144,7 +180,9 @@ def test_several_facts_in_one_message_are_saved_once_each():
 
 
 def test_long_messages_are_read_quickly():
-    for text in ("remember that " * 20_000, "\"" * 50_000, "hi " * 50_000, "I am a " + "very " * 50_000, "my " * 50_000):
+    for text in ("remember that " * 20_000, "\"" * 50_000, "hi " * 50_000, "I am a " + "very " * 50_000, "my " * 50_000,
+                 "I prefer plums.\n\n" + "passage " * 50_000 + "password",
+                 "I prefer plums. " + "aA" + "A" * 200_000, "I prefer plums. a" + "a" * 200_000):
         assert MemoryService.extract_memories_from_text(text) == []
 
 

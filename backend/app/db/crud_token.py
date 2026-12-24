@@ -8,7 +8,8 @@ from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from app.ai.llm import PLAN_QUOTAS
 from app.core.config import get_settings
-from app.db.models import DailyQuota, QuotaReservation, Message, GenerationDetails, Conversation
+from app.db.crud_chat import lock_conversation
+from app.db.models import DailyQuota, QuotaReservation, Message, GenerationDetails
 
 
 @dataclass(frozen=True)
@@ -153,7 +154,13 @@ class TokenUsageCRUD:
         tokens_used=None retains the full reservation (partial/unknown usage).
         Explicit 0 releases tokens on failure before any observable output.
         Accepted requests always consume one daily/burst request slot.
+
+        Rows are locked in the order conversation, approval, reservation, quota. Every
+        transaction that needs several of them keeps to it, so that none wait in a circle.
         """
+        owner = select(QuotaReservation.user_id).where(QuotaReservation.id == reservation_id).scalar_subquery()
+        may_save = assistant is not None and lock_conversation(
+            db, assistant.conversation_id, owner, assistant.thread_id)
         claimed = db.execute(update(QuotaReservation).where(
             QuotaReservation.id == reservation_id, QuotaReservation.status == "pending"
         ).values(status=outcome).returning(
@@ -179,15 +186,9 @@ class TokenUsageCRUD:
         unfunded = max(0, delta - before)
         db.execute(update(QuotaReservation).where(QuotaReservation.id == reservation_id)
                    .values(tokens_used=actual, unfunded_tokens=unfunded))
-        if assistant:
-            conversation = db.scalar(select(Conversation).where(
-                Conversation.id == assistant.conversation_id,
-                Conversation.user_id == user_id,
-                Conversation.thread_id == assistant.thread_id,
-            ).with_for_update())
-            if conversation is not None:
-                message = Message(conversation_id=conversation.id, role="assistant", content=assistant.content)
-                message.generation = GenerationDetails(model_used=assistant.model, mode_used=assistant.mode)
-                db.add(message)
+        if may_save:
+            message = Message(conversation_id=assistant.conversation_id, role="assistant", content=assistant.content)
+            message.generation = GenerationDetails(model_used=assistant.model, mode_used=assistant.mode)
+            db.add(message)
         db.commit()
         return actual, remaining

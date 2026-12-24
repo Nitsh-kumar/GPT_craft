@@ -3,7 +3,7 @@
 Nothing is saved from a message that seems to contain a secret (see `_has_secret`). Fixed rules
 cannot catch every secret. Not caught:
 - a secret that is not called one and looks like ordinary words or a short number
-  ("remember that I use plumtree for the bank", "remember 4821")
+  ("remember that I use plumtree for the bank", "my locker opens with 4821")
 - a name for it that is badly misspelled, or in a language that is not listed
 - a secret named in another message ("my password is the word I gave you earlier")
 - anything that the user adds by hand: `add_memory` does not check
@@ -99,8 +99,9 @@ NEXT_REQUEST = _rule(r",?\s+(?:and|then|so)\s+(?:please\s+|then\s+|now\s+)?"
                      r"(?:tell\s+me|show\s+me|give\s+me|help\s+me|explain|can\s+you|could\s+you|what|how)\b.*"
                      r"|,?\s+(?:please|thanks|thank\s+you|ok|okay)$")
 
+ROLE_PLAY = _rule(r"you(?:'re|\s+are)\s+(?:an?|the)\b")
 CONDITION = _rule(r"\b(?:if|unless|whether|suppose|assuming)\b")
-REPORTED = _rule(r"\b(?:told|said|says|asked|mentioned)\b")
+REPORTED = _rule(r"\b(?:told|said|says|asked|mentioned|wrote|writes)\b")
 TITLE = _rule(r"\b(?:song|lyrics|album|movie|film|book|novel|poem|episode)\b")
 MOMENTARY = _rule(r"\b(?:today|tonight|right\s+now|for\s+now|this\s+time|in\s+this\s+case|fails?|failing|broken|"
                   r"crash(?:es|ing)?|errors?|stuck|in\s+(?:this|the|my)\s+(?:story|game|scenario|novel|dream))\b")
@@ -123,17 +124,19 @@ SECRET_NAMES_WITH_TYPOS = (
 )
 SECRET_NAMES = {
     "pass", "passes", "passwd", "pwd", "pswd", "psw", "pw", "pin", "pins", "otp", "totp", "mfa", "cvv", "cvc", "ssn",
-    "iban", "login", "logins", "logon", "token", "tokens", "key", "keys", "apikey", "combination", "combo",
+    "iban", "login", "logins", "logon", "token", "tokens", "key", "keys", "apikey", "combination", "combo", "seed", "webhook",
     "passe", "clave", "senha", "parola", "haslo", "heslo", "sifre", "salasana", "passord", "kodeord",
     "geheimnis", "schlussel", "пароль",
 }
 SECRET_NAMES_WITHOUT_SPACES = ("密码", "密碼", "パスワード", "비밀번호", "पासवर्ड")
+LOOKALIKES = str.maketrans("@$013", "asoie")  # "p@ssw0rd"
 SECRET_SHAPE = _rule(
     # A number that belongs to a person, or a code with a number
     r"\b(?:social\s+security|(?:card|account|routing)\s+number|(?:seed|recovery)\s+(?:phrase|words))\b"
     r"|\bcode\b[^.!?\n]{0,40}\d{3,}|\b(?:door|gate|alarm|entry|access|security|verification|recovery|safe)\s+code\b"
-    # A URL with a password, a long number, a word with digits at the end
-    r"|://[^\s/:]{0,100}:[^\s/@]{1,100}@|(?:\d[ -]?){12,}|(?<![a-z])[a-z]{5,40}\d{2,}"
+    r"|\b(?:12|24|twelve|twenty-?\s?four)\s+words\b|(?:\bis|'s|[:=])\s*\d{4,8}\b"
+    # A URL with a password or a long part, a long number, a word with digits at the end
+    r"|://[^\s/:]{0,100}:[^\s/@]{1,100}@|://[^\s]{1,200}[/=]\w{16}|(?:\d[ -]?){12,}|(?<![a-z])[a-z]{5,40}\d{2,}"
     # Letters with digits and symbols, a long word with digits, a very long word, a word in mIxEd case
     r"|(?<!\S)(?=\S{0,99}[a-z])(?=\S{0,99}\d)(?:(?=\S{0,99}[!@#$%^&*])\S{8}|\S{16})"
     r"|(?<!\w)[\w+=]{20}|(?-i:(?<![A-Za-z])(?=[A-Za-z]{12})[A-Z]{0,40}(?:[a-z]{1,40}[A-Z]{1,40}){3})")
@@ -169,6 +172,7 @@ def _has_secret(message: str) -> bool:
         return True
     # "wifi_password", "dbPassword" and "contraseña" become plain separate words.
     plain = "".join(c for c in unicodedata.normalize("NFKD", message) if not unicodedata.combining(c))
+    plain = plain.translate(LOOKALIKES)
     spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", plain)
     words = set(re.findall(r"[^\W\d_]+", f"{plain} {spaced}".lower()))
     return any(_names_secret(word) for word in words)
@@ -336,7 +340,7 @@ class MemoryService:
 
             fact, category = found
             fact = NEXT_REQUEST.sub("", fact).strip(" ,;:")
-            if QUOTE_MARK in fact or CONDITION.search(fact) or REPORTED.search(fact) or len(fact) < 5:
+            if QUOTE_MARK in fact or CONDITION.search(fact) or ROLE_PLAY.match(fact) or REPORTED.search(fact) or len(fact) < 5:
                 continue
             if not any(fact.lower() in item["content"].lower() for item in extracted):
                 extracted.append({"content": fact, "category": category})
